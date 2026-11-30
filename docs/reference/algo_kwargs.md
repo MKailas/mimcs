@@ -372,7 +372,7 @@ for `elbo_draws` `5`, `learning_rate` `1e-3`, `b1` `0.9`, `b2` `0.999`, `eps` `1
 in brackets).
 `DADVIInit`: `init_radius`, `init_max_tries` (the start box, as above), and `init_dadvi_<option>`
 for `elbo_draws` `5` (at least 2), `standardize` `False`, `covariance` `"lr"` (or `"lr_lbfgs"`, `"diag"`),
-`history` `6`, `max_iters` `5000`, `rel_tol` `1e-9`, `c1` `1e-4`, `c2` `0.9`, `max_halvings` `30`,
+`history` `6`, `max_iters` `None` (1000 under trust_ncg, 5000 under L-BFGS), `rel_tol` `1e-9`, `c1` `1e-4`, `c2` `0.9`, `max_halvings` `30`,
 `draws` `100`, `lr_max_gb` `1.0` (the exact Hessian's memory budget in GiB, about n = 2364 in
 float64; above it `"lr"` uses `"lr_lbfgs"`; `None`, no cap), `init_log_sd` `0` (the start's log
 scale), `optimizer` `"trust_ncg"` (SciPy's trust-region Newton-CG, or `"lbfgs"`) with
@@ -380,7 +380,13 @@ scale), `optimizer` `"trust_ncg"` (SciPy's trust-region Newton-CG, or `"lbfgs"`)
 `cg_max_iters` `None` (`2n`), `secant` `None` (the `"lr_lbfgs"` read-out's pairs: `"cg"`, `cg_pairs`
 `200` exact pairs from CG at the fit, under trust_ncg; `"steps"`, the fit's own, under L-BFGS) (`c1`,
 `c2`, `max_halvings` are L-BFGS's only) (the same names in
-brackets). The exact Hessian is formed only for a converged fit.
+brackets). The exact Hessian is formed only for a converged fit. `init_dadvi_restarts` `1`
+(`restarts`): fit from that many `U(-radius, radius)` starts against the same fixed draws and
+start from the best objective's fit (costs all of them).
+`PathfinderInit`, `ADVIInit`, `DADVIInit`: `init_components` `None` (`components`): the
+log-density components the fit's target sums (e.g. a model's prior alone, if it is split into a
+prior and a likelihood); `None`, all. The start must still be finite under the full target. The
+counterpart of parallel tempering's `tempered`.
 `StepSizeLineSearch`: `step_size` `0.5` (the start; `spec.step_size`), `init_target_accept` `0.9`
 (`target_accept`), `init_step_size_min` `1e-6` (`step_size_min`), `init_step_size_max_halvings`
 `60` (`max_halvings`).

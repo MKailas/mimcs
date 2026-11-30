@@ -204,8 +204,8 @@ class SamplerSpec:
     #: PathfinderInit` --- a draw from single- / multi-path Pathfinder's normal approximation,
     #: Zhang et al. 2022) | ``"advi"`` (:class:`~mimcs.adaptation.ADVIInit` --- a draw from a
     #: mean-field ADVI fit by Adam) | ``"dadvi"`` (:class:`~mimcs.adaptation.DADVIInit` --- a draw
-    #: from a fixed-draw mean-field ELBO fit by L-BFGS, Giordano et al. 2024); one slot, so none can
-    #: stack on the uniform draw. Whichever it is, it keeps the parameters
+    #: from a fixed-draw mean-field ELBO fit by trust-region Newton-CG, Giordano et al. 2024); one
+    #: slot, so none can stack on the uniform draw. Whichever it is, it keeps the parameters
     #: ``build(init=...)`` supplied (``sampler.init_fixed``) and initializes only the rest.
     #: ``warm_start_init_rule`` sets ``None`` when the evidence carries draws, so a warm start
     #: survives ``initialize()``.
@@ -219,11 +219,15 @@ class SamplerSpec:
     #: ``elbo_draws`` 5, ``learning_rate`` 1e-3, ``b1`` 0.9, ``b2`` 0.999, ``eps`` 1e-8,
     #: ``max_iters`` 10000, ``patience`` 2000 and ``draws`` 100; for ``"dadvi"`` the start box plus
     #: ``elbo_draws`` 5, ``standardize`` False, ``covariance`` "lr" (or "lr_lbfgs" / "diag"),
-    #: ``history`` 6, ``max_iters`` 5000, ``rel_tol`` 1e-9, ``c1`` 1e-4, ``c2`` 0.9,
+    #: ``history`` 6, ``max_iters`` None (1000 under trust_ncg, 5000 under L-BFGS), ``rel_tol``
+    #: 1e-9, ``c1`` 1e-4, ``c2`` 0.9,
     #: ``max_halvings`` 30, ``draws`` 100, ``lr_max_gb`` 1.0, ``init_log_sd`` 0, ``optimizer``
     #: "trust_ncg" (or "lbfgs"), ``initial_trust_radius`` 1, ``max_trust_radius`` 1000,
-    #: ``trust_eta`` 0.15, ``gtol`` 1e-4, ``cg_max_iters`` None, ``secant`` None and ``cg_pairs``
-    #: 200.
+    #: ``trust_eta`` 0.15, ``gtol`` 1e-4, ``cg_max_iters`` None, ``secant`` None, ``cg_pairs``
+    #: 200 and ``restarts`` 1 (fits from that many starts, the best read out). ``"pathfinder"``,
+    #: ``"multipath"``, ``"advi"`` and ``"dadvi"`` also take ``components`` None: the model's
+    #: log-density components the fit sums (e.g. the prior alone), as ``tempering_params``'
+    #: ``tempered``; None, all.
     #: Unknown keys raise, and so do options for a ``None`` slot.
     position_init_params: dict = field(default_factory=dict)
 

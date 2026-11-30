@@ -105,16 +105,18 @@ _PER_TEMPERATURE_ADAPTATIONS = (
 
 #: Pathfinder's options, shared by its two slot values: ``{spec option: mixin kwarg}``.
 _PATHFINDER_OPTIONS = {
-    "radius": "init_radius", "max_tries": "init_max_tries",
+    "radius": "init_radius", "max_tries": "init_max_tries", "components": "init_components",
     **{k: f"init_pathfinder_{k}" for k in ("history", "max_iters", "rel_tol", "elbo_draws",
                                            "draws", "c1", "c2", "max_halvings", "patience")}}
 
 #: Mean-field ADVI's options (``"advi"``).
 _ADVI_OPTIONS = {"radius": "init_radius", "max_tries": "init_max_tries",
+                 "components": "init_components",
                  **{k: f"init_advi_{k}" for k in ADVI_DEFAULTS}}
 
 #: Fixed-draw mean-field VI's options (``"dadvi"``).
 _DADVI_OPTIONS = {"radius": "init_radius", "max_tries": "init_max_tries",
+                  "components": "init_components", "restarts": "init_dadvi_restarts",
                   **{k: f"init_dadvi_{k}" for k in DADVI_DEFAULTS}}
 
 #: The position initializers selectable by ``SamplerSpec.position_init``, keyed by its value:
@@ -145,6 +147,9 @@ _STEP_SIZE_INIT = {
 _FACTORY_OWNED_KWARGS = {
     "init_radius": "spec.position_init_params['radius']",
     "init_max_tries": "spec.position_init_params['max_tries']",
+    "init_components": "spec.position_init_params['components'] (pathfinder / multipath / advi / "
+                       "dadvi)",
+    "init_dadvi_restarts": "spec.position_init_params['restarts'] (dadvi)",
     "init_target_accept": "spec.step_size_init_params['target_accept']",
     "init_step_size_min": "spec.step_size_init_params['step_size_min']",
     "init_step_size_max_halvings": "spec.step_size_init_params['max_halvings']",

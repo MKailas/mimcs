@@ -555,3 +555,65 @@ def test_evidence_turns_the_position_initializer_off_so_the_warm_start_survives(
     spec.position_init = "uniform"
     s = spec.build(seed=1).initialize()
     assert not np.allclose(np.asarray(s.state.sample), last)
+
+
+# --------------------------------------------------------------------------- #
+# fitting on some components (init_components)                               #
+# --------------------------------------------------------------------------- #
+
+
+def _prior_and_likelihood():
+    """x (3,): a N(0, 1) prior, and a likelihood that puts x at 3 (sd 0.1) and is -inf unless
+    every x > 0 --- so most prior draws are not valid starts under the full target."""
+    lik = lambda p: jnp.where(jnp.all(p["x"] > 0),
+                              -0.5 * jnp.sum(((p["x"] - 3.0) / 0.1) ** 2), -jnp.inf)
+    return Model([EuclideanParameter("x", (3,))],
+                 {"prior": lambda p: -0.5 * jnp.sum(p["x"] ** 2), "lik": lik})
+
+
+@pytest.mark.parametrize("method", ["pathfinder", "advi", "dadvi"])
+def test_a_fit_on_the_prior_alone_starts_from_a_valid_prior_draw(method):
+    """``components=["prior"]``: the fit's target is the prior (its ELBO is the prior's, about
+    log Z = 0, up to the estimate's noise), and the start is a draw from it that is valid under the full target (all x > 0).
+    CONTROL: the default fit (all components) starts at the posterior, x ~ 3, with a far lower
+    ELBO."""
+    from mimcs.factory import analyze
+
+    def run(params):
+        spec = analyze(_prior_and_likelihood())
+        spec.position_init, spec.position_init_params = method, params
+        s = spec.build(seed=0).initialize()
+        rep = s.init_report
+        elbo = max(rep["elbo"]) if isinstance(rep["elbo"], list) else rep["elbo"]
+        return np.asarray(s.state.sample), float(np.sum(np.asarray(s.state.log_prob))), elbo, rep
+
+    x, lp, elbo, rep = run({"components": ["prior"]})
+    assert rep["components"] == ["prior"] and np.isfinite(lp) and np.all(x > 0)
+    assert np.max(np.abs(x - 3.0)) > 0.5 and elbo > -5.0          # (Pathfinder's: a 5-draw max)
+    x, lp, elbo, rep = run({})
+    assert rep["components"] is None and np.max(np.abs(x - 3.0)) < 0.5 and elbo < -10.0
+    _, _, _, rep = run({"components": ["lik", "prior"]})          # all of them: the default
+    assert rep["components"] is None
+
+
+def test_init_components_are_validated():
+    from mimcs.factory import analyze
+    spec = analyze(_prior_and_likelihood())
+    spec.position_init = "dadvi"
+    spec.position_init_params = {"components": "prior"}           # one name, as a string
+    assert spec.build(seed=0)._init_components == ("prior",)
+    for bad, match in ((["likelihood"], r"not log-density components of this model; its "
+                                        r"components are \['prior', 'lik'\]"),
+                       ([], "at least one component"), ([1], "at least one component"),
+                       (3, "a component name")):
+        spec.position_init_params = {"components": bad}
+        with pytest.raises(ValueError, match=match):
+            spec.build(seed=0)
+    spec.position_init = "uniform"
+    spec.position_init_params = {"components": ["prior"]}
+    with pytest.raises(ValueError, match="unknown position_init_params"):
+        spec.build(seed=0)
+    spec.position_init, spec.position_init_params = "pathfinder", {}
+    spec.algo_kwargs = {"init_components": ["prior"]}
+    with pytest.raises(ValueError, match="which the factory sets itself"):
+        spec.build(seed=0)
