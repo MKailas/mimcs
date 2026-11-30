@@ -316,6 +316,57 @@ def test_options_are_validated():
         dadvi_options({"learning_rate": 1e-3})
 
 
+def test_max_iters_defaults_per_optimizer():
+    """``max_iters=None``: 1000 under the trust region (cluster study: no x64 fit but
+    reg_horseshoe's took more than 735 iterations), 5000 under L-BFGS (which needed them on cscm
+    and diamonds); an explicit value is kept under either."""
+    assert dadvi_options({})["max_iters"] == 1000
+    assert dadvi_options({"optimizer": "lbfgs"})["max_iters"] == 5000
+    assert dadvi_options({"optimizer": "lbfgs", "max_iters": 7})["max_iters"] == 7
+    assert dadvi_options({"max_iters": 5000})["max_iters"] == 5000
+    with pytest.raises(ValueError, match="max_iters must be"):
+        dadvi_options({"max_iters": 0})
+
+
+def _two_basins(x):
+    """Two coordinates, each a two-component mixture: a minor mode at -3 (weight 0.2) and the
+    major one at +3; no support beyond x0 = 10 (so a start there has no finite F)."""
+    comp = jnp.logaddexp(jnp.log(0.2) - 0.5 * ((x + 3.0) / 0.5) ** 2,
+                         jnp.log(0.8) - 0.5 * ((x - 3.0) / 0.5) ** 2)
+    return jnp.where(x[0] < 10.0, jnp.sum(comp), -jnp.inf)
+
+
+def test_restarts_read_out_the_best_fit_against_the_same_draws(x64):
+    """Several starts: each fitted against the same fixed draws, so the objectives compare, and
+    the best is read out --- exactly the single-start fit from that start. A start with no finite
+    objective is never chosen. CONTROL: the single-start fits from the minor and the major basin
+    differ, so choosing is not vacuous; reordering the starts moves only ``restart``."""
+    key = jax.random.PRNGKey(3)
+    minor, major, off = jnp.full(2, -2.5), jnp.full(2, 2.5), jnp.array([20.0, 0.0])
+    opts = dict(covariance="diag")                     # no read-out cost, so n_grad adds up
+    a, b = dadvi(_two_basins, minor, key, **opts), dadvi(_two_basins, major, key, **opts)
+    assert float(b.elbo) > float(a.elbo) + 1.0                  # control: the basins differ
+    assert np.max(np.abs(np.asarray(a.center) + 3)) < 0.5
+    assert int(a.restart) == 0 and np.array_equal(np.asarray(a.elbo_starts), [float(a.elbo)])
+    named = {"off": off, "minor": minor, "major": major}
+    for order in (("off", "minor", "major"), ("major", "off", "minor")):
+        m = dadvi(_two_basins, jnp.stack([named[k] for k in order]), key, **opts)
+        assert int(m.restart) == order.index("major")
+        f = np.asarray(m.elbo_starts)
+        assert f[order.index("off")] == -np.inf
+        np.testing.assert_allclose(f[order.index("minor")], float(a.elbo), rtol=1e-12)
+        np.testing.assert_allclose(f[order.index("major")], float(b.elbo), rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(m.draws), np.asarray(b.draws), rtol=1e-10)
+        assert (int(m.n_iter), int(m.stop)) == (int(b.n_iter), int(b.stop))
+        assert int(m.n_hvp) == int(a.n_hvp) + int(b.n_hvp)
+        # the off start: F at the start and at each of its 10 shrunk scales, 5 gradients each
+        assert int(m.n_grad) == int(a.n_grad) + int(b.n_grad) + 5 * 11
+    with pytest.raises(ValueError, match="one start"):
+        dadvi(_two_basins, jnp.zeros((0, 2)), key)
+    with pytest.raises(ValueError, match="one start"):
+        dadvi(_two_basins, jnp.zeros((2, 2, 2)), key)
+
+
 def test_over_the_memory_budget_lr_uses_the_lbfgs_readout():
     """``lr_max_gb`` below the Hessian's estimated memory: ``"lr"`` is exactly the ``"lr_lbfgs"``
     fit (same draws, same count, no Hessian), flagged ``lr_capped`` and not ``lr_failed``.
@@ -432,6 +483,50 @@ def test_under_tempering_each_rung_starts_at_its_own_draw():
     assert not np.allclose(rows[0], rows[1]) and not np.allclose(rows[1], rows[2])
     assert np.max(np.abs(rows[:, :3] - 3.0)) < 0.5
     assert np.all(np.isfinite(np.asarray(s.state.log_prob)))
+
+
+def _bimodal_model():
+    return Model([EuclideanParameter("x", (2,))], {"lp": lambda p: _two_basins(p["x"])})
+
+
+def test_restarts_start_from_the_best_of_several_fits():
+    """``restarts``: ``R`` pi_0 starts (the first the single-start run's), the best objective's
+    fit read out, every fit's cost counted. CONTROL: on this seed the single start's fit puts
+    the second coordinate in the minor basin, and the best restart's both in the major one."""
+    import mimcs.vi.deterministic as dt
+    seen = []
+    real = dt.dadvi
+
+    def wrapped(logp, x0, key, **kw):
+        seen.append(np.asarray(x0))
+        return real(logp, x0, key, **kw)
+    spec = analyze(_bimodal_model())
+    spec.position_init = "dadvi"
+    dt.dadvi = wrapped
+    try:
+        one = spec.build(seed=3).initialize()
+        spec.position_init_params = {"restarts": 5}
+        five = spec.build(seed=3).initialize()
+    finally:
+        dt.dadvi = real
+    r1, r5 = one.init_report, five.init_report
+    assert seen[0].shape == (2,) and seen[1].shape == (5, 2)
+    assert np.array_equal(seen[1][0], seen[0])                 # the first start is the same
+    assert (r1["restarts"], r1["restart"], r1["elbo_starts"]) == (1, 0, [r1["elbo"]])
+    assert r5["restarts"] == 5 and len(r5["elbo_starts"]) == 5
+    assert r5["elbo"] == max(r5["elbo_starts"]) == r5["elbo_starts"][r5["restart"]]
+    np.testing.assert_allclose(r5["elbo_starts"][0], r1["elbo"], rtol=1e-5)
+    assert r1["elbo"] < r5["elbo"] - 1.0                       # control: the first fit is worse
+    assert np.asarray(one.state.sample)[1] < -2 and np.all(np.asarray(five.state.sample) > 2)
+    assert r5["grad_evals"] > 3 * r1["grad_evals"]
+    for bad in (0, 1.5, True):
+        spec.position_init_params = {"restarts": bad}
+        with pytest.raises(ValueError, match="init_dadvi_restarts must be"):
+            spec.build(seed=2)
+    spec.position_init = "pathfinder"
+    spec.position_init_params = {"restarts": 2}
+    with pytest.raises(ValueError, match="unknown position_init_params"):
+        spec.build(seed=2)
 
 
 def test_a_static_base_refuses_dadvi():

@@ -71,6 +71,14 @@ cannot reach a finite trial in 30 halvings from a gradient of 1e14). It stops on
 relative-decrease test (``rel_tol``), on a failed line search, or at ``max_iters`` steps. Either
 way ascent is monotone, so the last iterate is the best. A fit that never took a step has
 **failed**: the result repeats its centre with ``log q = +inf`` (Pathfinder's convention).
+
+**Restarts.** ``x0`` may be several starts, ``(R, n)``: each is fitted, one after another (one
+compilation, ``lax.map``), against the *same* fixed draws, so every fit maximises the same ``F``
+and their objectives compare directly. The fit with the highest finite ``F`` that took a step is
+read out (the Hessian is formed once); the costs are those of all ``R`` fits. A mode-seeking start
+inherits whichever local optimum its fit reaches (hmm_gaussian: 3 of 8 fits in a basin ~100 nats
+below the main one, cluster study 2026-11-29); restarts trade ``R`` fits for a better chance at the
+global one.
 """
 
 from __future__ import annotations
@@ -91,11 +99,15 @@ __all__ = ["DADVIResult", "dadvi", "DADVI_DEFAULTS", "dadvi_options", "STOP_REAS
            "READOUTS", "OPTIMIZERS", "lr_memory_gb"]
 
 #: Defaults: ``K = 5`` draws (as Pathfinder's ELBO), Pathfinder's L-BFGS settings (history 6,
-#: Wolfe constants, line-search cap), 5000 iterations, ``M = 100`` draws from the result.
-#: ``max_iters`` 5000 (Pathfinder's 1000 until the cluster study, 2026-11-24): at 1000 every fit
-#: on cscm and reg_horseshoe stopped at the cap, and the exact read-out needs a converged fit;
-#: at 5000 cscm_observed converges 4/4 and its exact read-out gives Pareto k 0.63 (3.2 at 1000),
-#: and diamonds 8/8 (1/8 at 1000), for a fit that costs a fraction of the Hessian.
+#: Wolfe constants, line-search cap), ``M = 100`` draws from the result. ``max_iters`` None: 1000
+#: under trust_ncg, 5000 under L-BFGS. L-BFGS needs the 5000 (cluster study, 2026-11-24): at 1000
+#: every L-BFGS fit on cscm and reg_horseshoe stopped at the cap, and the exact read-out needs a
+#: converged fit; at 5000 cscm_observed converges 4/4 (Pareto k 0.63, 3.2 at 1000) and diamonds
+#: 8/8 (1/8 at 1000). The trust region needs far fewer iterations, each costing up to ``2n``
+#: Hessian-vector products: across the cluster study's x64 fits (rounds 2-3, every target, 4-8
+#: seeds, the 160 run-phase starts) none took more than 735 iterations, rejected ones included,
+#: except reg_horseshoe, which reached 5000 on every seed at 0.54x a uniform start's whole warmup
+#: in gradients; 1000 bounds that cost (2026-11-30).
 #: ``rel_tol`` 1e-9 (about L-BFGS-B's factr 1e7) from the traces (2026-11-22, writeups/dadvi_init):
 #: 1e-6 stops 8-116 nats short on kilpisjarvi, irt and hmm; 1e-13 costs 1.5x the iterations for
 #: <= 17 nats, and diamonds never reaches 1e-9 within 1000. ``covariance="lr"`` (the exact
@@ -122,13 +134,16 @@ __all__ = ["DADVIResult", "dadvi", "DADVI_DEFAULTS", "dadvi_options", "STOP_REAS
 #: -31k .. -33k for 1-3 s (2026-11-26, 2 seeds; the exact read-out: bci -3.2k, Pareto k 7.4).
 #: Under L-BFGS its own pairs are as good (cscm_imputed -32.6k against CG's -33.3k .. -34.5k).
 DADVI_DEFAULTS = dict(elbo_draws=5, standardize=False, covariance="lr", history=6,
-                      max_iters=5000, rel_tol=1e-9, c1=1e-4, c2=0.9, max_halvings=30, draws=100,
+                      max_iters=None, rel_tol=1e-9, c1=1e-4, c2=0.9, max_halvings=30, draws=100,
                       lr_max_gb=1.0, init_log_sd=0.0, optimizer="trust_ncg",
                       initial_trust_radius=1.0, max_trust_radius=1000.0, trust_eta=0.15,
                       gtol=1e-4, cg_max_iters=None, secant=None, cg_pairs=200)
 
 #: ``optimizer`` values: the trust-region Newton-CG (SciPy's ``trust-ncg``, the paper's) and L-BFGS.
 OPTIMIZERS = ("trust_ncg", "lbfgs")
+
+#: ``max_iters=None``'s value per optimizer (see :data:`DADVI_DEFAULTS`).
+_MAX_ITERS = {"trust_ncg": 1000, "lbfgs": 5000}
 
 #: The exact read-out's extra peak memory, in units of its ``2n x 2n`` Hessian: measured 4.6-6.2
 #: at n = 5019-8000 (bci and correlated-Gaussian targets, float32 and float64, 8 and 32 CPUs;
@@ -169,7 +184,10 @@ class DADVIResult(NamedTuple):
     the Hessian was not formed because the fit did not converge (a fallback, so ``lr_failed`` is
     set too). ``n_iter`` counts accepted steps, ``n_hvp`` the CG's Hessian-vector products and
     ``n_cg_capped`` the CG solves cut off by ``cg_max_iters`` (both 0 under ``"lbfgs"``). A failed
-    fit (no step taken) repeats its centre with ``log_q = +inf``.
+    fit (no step taken) repeats its centre with ``log_q = +inf``. With several starts, ``restart``
+    is the index of the fit read out and ``elbo_starts`` (R,) each fit's objective (``-inf`` for
+    one that took no step); every field but ``n_grad``, ``n_hvp`` and ``n_cg_capped`` (the totals
+    over all fits) is the chosen fit's. One start: ``restart`` 0, ``elbo_starts`` ``(elbo,)``.
     """
     draws: Array
     log_p: Array
@@ -190,6 +208,8 @@ class DADVIResult(NamedTuple):
     lr_skipped: Array
     n_hvp: Array
     n_cg_capped: Array
+    restart: Array
+    elbo_starts: Array
 
 
 class _Carry(NamedTuple):
@@ -520,8 +540,8 @@ def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize:
          max_trust_radius: float = 1000.0, trust_eta: float = 0.15, gtol: float = 1e-4,
          cg_max_iters: int | None = None, secant: str | None = None,
          cg_pairs: int = 200) -> DADVIResult:
-    """One fit, traceable."""
-    n = x0.shape[0]
+    """One fit (``x0`` (n,)) or the best of several (``x0`` (R, n)), traceable."""
+    n = x0.shape[-1]
     capped = (covariance == "lr" and lr_max_gb is not None
               and lr_memory_gb(n, x0.dtype) > lr_max_gb)
     if capped:                            # static: the Hessian is never traced
@@ -544,8 +564,22 @@ def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize:
 
         def body(c):
             return _step(vg, c, **opts)
-    c = jax.lax.while_loop(lambda c: c.stop == 0, body,
-                           _init(vg, x0, history, init_log_sd, initial_trust_radius))
+    def run(x):
+        return jax.lax.while_loop(lambda c: c.stop == 0, body,
+                                  _init(vg, x, history, init_log_sd, initial_trust_radius))
+
+    if x0.ndim == 1:
+        c = run(x0)
+        best, f_starts = jnp.asarray(0), c.f[None]
+        n_eval, n_hvp, n_cg_capped = c.n_eval, c.n_hvp, c.n_cg_capped
+    else:
+        # one after another (memory: one fit's carry at a time), against the same fixed draws
+        cs = jax.lax.map(run, x0)
+        f_starts = jnp.where((cs.k > 0) & jnp.isfinite(cs.f), cs.f, -jnp.inf)
+        best = jnp.argmax(f_starts)
+        c = jax.tree_util.tree_map(lambda a: a[best], cs)
+        n_eval, n_hvp, n_cg_capped = (jnp.sum(cs.n_eval), jnp.sum(cs.n_hvp),
+                                      jnp.sum(cs.n_cg_capped))
     factors, n_pair_hvp = None, 0
     if secant is None:
         secant = "cg" if optimizer == "trust_ncg" else "steps"
@@ -567,14 +601,14 @@ def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize:
     log_p = jnp.where(failed, logp(center), log_p)
     return DADVIResult(draws=phi, log_p=log_p, log_q=log_q, mean=c.eta[:n], log_sd=c.eta[n:],
                        center=center, elbo=c.f, n_iter=c.k, stop=c.stop,
-                       n_grad=(c.n_eval * elbo_draws + 2 * elbo_draws * (c.n_hvp + n_pair_hvp)
+                       n_grad=(n_eval * elbo_draws + 2 * elbo_draws * (n_hvp + n_pair_hvp)
                                + n_hess),
                        n_value=jnp.asarray(draws + 1),
                        omega0=init_log_sd - _SHRINK * c.shrinks, readout=readout,
                        lr_failed=readout < READOUTS.index(covariance), failed=failed,
                        lr_capped=jnp.asarray(capped), lr_skipped=skipped,
-                       n_hvp=c.n_hvp + n_pair_hvp,
-                       n_cg_capped=c.n_cg_capped)
+                       n_hvp=n_hvp + n_pair_hvp,
+                       n_cg_capped=n_cg_capped, restart=best, elbo_starts=f_starts)
 
 
 def dadvi_options(kwargs: dict) -> dict:
@@ -584,6 +618,11 @@ def dadvi_options(kwargs: dict) -> dict:
     if unknown:
         raise TypeError(f"unknown DADVI option(s) {unknown} (it takes {sorted(opts)})")
     opts.update(kwargs)
+    if opts["optimizer"] not in OPTIMIZERS:
+        raise ValueError(f"DADVI option optimizer must be one of {list(OPTIMIZERS)}, got "
+                         f"{opts['optimizer']!r}")
+    if opts["max_iters"] is None:
+        opts["max_iters"] = _MAX_ITERS[opts["optimizer"]]
     for name, low in (("elbo_draws", 2), ("history", 1), ("max_iters", 1),
                       ("max_halvings", 1), ("draws", 1)):
         v = opts[name]
@@ -610,9 +649,6 @@ def dadvi_options(kwargs: dict) -> dict:
             and math.isfinite(w0)):
         raise ValueError(f"DADVI option init_log_sd must be a finite number, got {w0!r}")
     opts["init_log_sd"] = float(w0)
-    if opts["optimizer"] not in OPTIMIZERS:
-        raise ValueError(f"DADVI option optimizer must be one of {list(OPTIMIZERS)}, got "
-                         f"{opts['optimizer']!r}")
     for name in ("initial_trust_radius", "max_trust_radius", "trust_eta", "gtol"):
         v = opts[name]
         if not (isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
@@ -653,10 +689,14 @@ def dadvi_options(kwargs: dict) -> dict:
 def dadvi(logp: Callable[[Array], Array], x0, key, **options) -> DADVIResult:
     """Fixed-draw mean-field VI (DADVI) on a flat target ``logp: (n,) -> ()`` from ``x0``.
 
-    ``options`` are those of :data:`DADVI_DEFAULTS`. ``logp`` may return ``-inf``/NaN off its
-    support. Compiled once per call (``logp`` is closed over), so call it once per fit rather than
-    in a loop.
+    ``x0`` is one start ``(n,)`` or several ``(R, n)``, of which the best fit is read out (see
+    *Restarts* in the module docstring). ``options`` are those of :data:`DADVI_DEFAULTS`.
+    ``logp`` may return ``-inf``/NaN off its support. Compiled once per call (``logp`` is closed
+    over), so call it once per fit rather than in a loop.
     """
     opts = dadvi_options(options)
     x0 = jnp.asarray(x0, float)
+    if x0.ndim not in (1, 2) or x0.shape[0] == 0:
+        raise ValueError(f"DADVI's x0 must be one start (n,) or several (R, n), got shape "
+                         f"{x0.shape}")
     return jax.jit(lambda x, k: _fit(logp, x, k, **opts))(x0, key)

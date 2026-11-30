@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **DADVI: 1000 trust-region iterations; restarts; initializers can fit some components.**
+  `max_iters` defaults to `None`: 1000 under trust_ncg, 5000 under L-BFGS. No x64 trust-region fit in the cluster
+  study took more than 735 iterations except reg_horseshoe's, which ran to 5000 at 0.54x a uniform
+  start's warmup; at 1000 its cost falls 6-24x (F -548/-470 against -503/-347). A new
+  `restarts` option (default 1) fits DADVI from several starts against the same fixed draws and
+  reads out the best objective (`dadvi` takes `x0` of shape `(R, n)`). On hmm_gaussian (8 seeds)
+  5 restarts left 0/8 chains in a local mode against 3/8, for 4.2x the init gradients; end to end,
+  gradients per unit of min ESS fell from 5.0k to 0.3k (mean). A new `components` option
+  for Pathfinder, ADVI and DADVI fits only the named log-density components (e.g. the prior), as
+  parallel tempering's `tempered`; the start must still be finite under the full target.
 - **DADVI trust-ncg: sounder stops.** The Newton-decrement stop could fire on a loose CG step along a stiff direction, far from the optimum: reg_horseshoe stopped at F -538 to -721 with |grad| 26, against L-BFGS's -498. A candidate is now re-solved tightly (with an early exit once its gain is clear) and also checked against the Cauchy point's gain. rho has a rounding guard (100 eps |F|), and the CG solves on the normalised gradient (float32 overflow).
   - Local, 8 seeds: f32 "trust region" stops at the optimum went from 9 to 0 (hmm draws' ELBO -1795 -> -1721); f32 bci_small from the uniform start converges on 8/8 (was 6/8).
   - reg_horseshoe reaches F -347 to -502 but runs to max_iters. kilpisjarvi's F improves.

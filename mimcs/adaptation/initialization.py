@@ -33,6 +33,15 @@ names.
   acceptance reaches a (high, conservative) target, so the chain starts moving; warmup's
   Robbins--Monro adaptation tunes it from there.
 
+**Fitting on some components.** The three fitted initializers take ``init_components``: the names
+of the model's log-density components (:attr:`~mimcs.model.Model.log_prob_fns`) the fit's target
+sums, ``None`` (default) for all of them --- the counterpart of parallel tempering's
+``tempered=``. A model split into a prior and a likelihood can then be fitted on its prior alone,
+which may be far cheaper to evaluate and good enough to start from. The chart Jacobian is always
+included (it is a change of variables, not part of the target). The draws the start is chosen from
+must still have a finite density and gradient under the **full** target, which is the one the
+chain samples.
+
 Both are HMC-specific (they use the Hamiltonian machinery: ``state_at_coordinate``,
 ``sample_momentum``, the integrator). Draws use a dedicated PRNG substream derived from the
 sampler seed, independent of the per-step RNG buffer. The discrete labels are drawn by the Gibbs
@@ -93,6 +102,39 @@ def _radius_and_tries(self, kwargs):
            isinstance(self._init_max_tries, (int, np.integer)) and self._init_max_tries >= 1,
            "an integer >= 1")
     self._init_max_tries = int(self._init_max_tries)
+
+
+def _components_option(self, kwargs):
+    """``init_components``, validated against the model's log-density components: ``None`` for
+    all of them (also when every one is named), else a tuple of names in the model's order."""
+    names = kwargs.get("init_components")
+    self._init_components = None
+    if names is None:
+        return
+    if isinstance(names, str):
+        names = (names,)
+    base = getattr(self.model, "base", self.model)          # parallel tempering: one rung's model
+    known = list(base.log_prob_fns)
+    try:
+        names = list(names)
+    except TypeError:
+        raise ValueError(f"init_components must be a component name, a sequence of them or None, "
+                         f"got {names!r}") from None
+    if not names or not all(isinstance(n, str) for n in names):
+        raise ValueError(f"init_components must name at least one component (strings), got "
+                         f"{names!r}; None fits on all of them")
+    unknown = sorted(set(names) - set(known))
+    if unknown:
+        raise ValueError(
+            f"init_components names {unknown}, which are not log-density components of this "
+            f"model; its components are {known}")
+    chosen = tuple(n for n in known if n in set(names))
+    self._init_components = None if len(chosen) == len(known) else chosen
+
+
+def _components_note(self) -> str:
+    return (f"; fitted on component(s) {', '.join(self._init_components)}"
+            if self._init_components else "")
 
 
 def _keep_supplied(self, state, fixed, who: str):
@@ -304,6 +346,7 @@ class PathfinderInit:
     sampler's gradient-evaluation units, wall time).
 
     Kwargs: ``init_radius`` / ``init_max_tries`` (the start box, as for :class:`UniformInit`),
+    ``init_components`` (the components fitted, see the module docstring; ``None``: all),
     ``init_pathfinder_paths`` (1), ``init_pathfinder_resample`` (100) and
     ``init_pathfinder_<option>`` for each of :data:`mimcs.vi.PATHFINDER_DEFAULTS`. The factory sets
     them from ``spec.position_init_params``.
@@ -312,6 +355,7 @@ class PathfinderInit:
     def _init_hooks(self, **kwargs):
         from ..vi.pathfinder import PATHFINDER_DEFAULTS, pathfinder_options
         _radius_and_tries(self, kwargs)
+        _components_option(self, kwargs)
         self._pf_paths = kwargs.get("init_pathfinder_paths", 1)
         self._pf_resample = kwargs.get("init_pathfinder_resample", 100)
         for name in ("init_pathfinder_paths", "init_pathfinder_resample"):
@@ -367,7 +411,8 @@ class PathfinderInit:
             l_star=[int(v) for v in paths.l_star], elbo=[float(v) for v in paths.elbo],
             failed=int(np.sum(paths.failed)), khat=khat, distinct=distinct,
             grad_evals=n_grad * units, value_evals=int(np.sum(paths.n_value)) * units,
-            seconds=time.perf_counter() - t0)
+            seconds=time.perf_counter() - t0,
+            components=list(self._init_components) if self._init_components else None)
         log.info("initial position: %s over %d free coordinate(s): %s iteration(s), best ELBO "
                  "%.6g at iteration %d, Pareto k %.2f, %d distinct draw(s), %d gradient + %d "
                  "density evaluation(s), %.2f s; log density at the start %.6g%s",
@@ -377,7 +422,8 @@ class PathfinderInit:
                  float(paths.elbo[best]), int(paths.l_star[best]), khat, distinct,
                  self.init_report["grad_evals"], self.init_report["value_evals"],
                  self.init_report["seconds"], float(jnp.sum(candidate.log_prob)),
-                 f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 (f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 + _components_note(self))
         if self.init_report["failed"]:
             log.info("%s: %d of %d path(s) failed (no finite ELBO)", who,
                      self.init_report["failed"], self._pf_paths)
@@ -397,13 +443,15 @@ class ADVIInit:
     ELBO estimate and its iteration, skipped iterations, Pareto k of the draws, distinct draws,
     evaluations (in the sampler's gradient-evaluation units) and wall time.
 
-    Kwargs: ``init_radius`` / ``init_max_tries`` and ``init_advi_<option>`` for each of
-    :data:`mimcs.vi.ADVI_DEFAULTS`. The factory sets them from ``spec.position_init_params``.
+    Kwargs: ``init_radius`` / ``init_max_tries``, ``init_components`` and ``init_advi_<option>``
+    for each of :data:`mimcs.vi.ADVI_DEFAULTS`. The factory sets them from
+    ``spec.position_init_params``.
     """
 
     def _init_hooks(self, **kwargs):
         from ..vi.meanfield import ADVI_DEFAULTS, advi_options
         _radius_and_tries(self, kwargs)
+        _components_option(self, kwargs)
         self._advi_options = advi_options(
             {k: kwargs[f"init_advi_{k}"] for k in ADVI_DEFAULTS if f"init_advi_{k}" in kwargs})
         self.init_report = None
@@ -439,7 +487,8 @@ class ADVIInit:
             dropped=int(res.n_dropped), failed=int(failed), khat=khat,
             distinct=int(len(np.unique(candidates, axis=0))),
             grad_evals=(int(res.n_grad) + n_checked) * units,
-            value_evals=int(res.n_value) * units, seconds=time.perf_counter() - t0)
+            value_evals=int(res.n_value) * units, seconds=time.perf_counter() - t0,
+            components=list(self._init_components) if self._init_components else None)
         log.info("initial position: ADVI (mean-field) over %d free coordinate(s): %d "
                  "iteration(s), best ELBO estimate %.6g at iteration %d, %d skipped, Pareto k "
                  "%.2f, %d gradient + %d density evaluation(s), %.2f s; log density at the start "
@@ -447,7 +496,8 @@ class ADVIInit:
                  int(res.best_iter), int(res.n_skipped), khat, self.init_report["grad_evals"],
                  self.init_report["value_evals"], self.init_report["seconds"],
                  float(jnp.sum(candidate.log_prob)),
-                 f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 (f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 + _components_note(self))
         if failed:
             log.warning("ADVI: no iteration had a finite density and gradient at all of its draws;"
                         " the fit never moved from its start")
@@ -471,13 +521,27 @@ class DADVIInit:
     (``elbo_out``), the read-out drawn from, Pareto k, distinct draws, evaluations (in the
     sampler's gradient-evaluation units) and wall time.
 
-    Kwargs: ``init_radius`` / ``init_max_tries`` and ``init_dadvi_<option>`` for each of
-    :data:`mimcs.vi.DADVI_DEFAULTS`. The factory sets them from ``spec.position_init_params``.
+    **Restarts** (``init_dadvi_restarts``, default 1): that many ``pi_0`` starts (the first is the
+    single-start run's), each fitted against the same fixed draws, and the fit with the highest
+    objective read out (:func:`mimcs.vi.dadvi` with several starts); it costs the ``R`` fits. The
+    report adds ``restarts``, each fit's objective (``elbo_starts``) and the one chosen
+    (``restart``).
+
+    Kwargs: ``init_radius`` / ``init_max_tries``, ``init_components``, ``init_dadvi_restarts`` and
+    ``init_dadvi_<option>`` for each of :data:`mimcs.vi.DADVI_DEFAULTS`. The factory sets them
+    from ``spec.position_init_params``.
     """
 
     def _init_hooks(self, **kwargs):
         from ..vi.deterministic import DADVI_DEFAULTS, dadvi_options
         _radius_and_tries(self, kwargs)
+        _components_option(self, kwargs)
+        self._dadvi_restarts = kwargs.get("init_dadvi_restarts", 1)
+        _check("init_dadvi_restarts", self._dadvi_restarts,
+               isinstance(self._dadvi_restarts, (int, np.integer))
+               and not isinstance(self._dadvi_restarts, bool) and self._dadvi_restarts >= 1,
+               "an integer >= 1")
+        self._dadvi_restarts = int(self._dadvi_restarts)
         self._dadvi_options = dadvi_options(
             {k: kwargs[f"init_dadvi_{k}"] for k in DADVI_DEFAULTS if f"init_dadvi_{k}" in kwargs})
         self.init_report = None
@@ -496,8 +560,11 @@ class DADVIInit:
         t0 = time.perf_counter()
         target = _free_target(self, state, fixed)
         key_start, key_fit = jax.random.split(_init_key(self._seed, 3))   # Pathfinder's start
-        starts, n_checked = _pi0_starts(self, target, key_start, 1, who, fixed)
-        res = dadvi(target.logp, starts[0], key_fit, **self._dadvi_options)
+        R = self._dadvi_restarts
+        starts, n_checked = _pi0_starts(self, target, key_start, R, who, fixed)
+        # several starts: fitted against the same fixed draws (key_fit), the best one read out
+        res = dadvi(target.logp, starts[0] if R == 1 else jnp.stack(starts), key_fit,
+                    **self._dadvi_options)
         failed = bool(res.failed)
         candidates = np.asarray(res.draws)
         log_w = np.asarray(res.log_p) - np.asarray(res.log_q)
@@ -518,7 +585,10 @@ class DADVIInit:
             lr_capped=int(bool(res.lr_capped)), lr_skipped=int(bool(res.lr_skipped)),
             omega0=float(res.omega0), failed=int(failed),
             grad_evals=(int(res.n_grad) + n_checked) * units,
-            value_evals=int(res.n_value) * units, seconds=time.perf_counter() - t0)
+            value_evals=int(res.n_value) * units, seconds=time.perf_counter() - t0,
+            restarts=R, restart=int(res.restart),
+            elbo_starts=[float(v) for v in np.asarray(res.elbo_starts)],
+            components=list(self._init_components) if self._init_components else None)
         log.info("initial position: DADVI (fixed-draw mean-field VI) over %d free coordinate(s): "
                  "%d %s step(s) (stopped: %s), objective %.6g, draws' ELBO %.6g, Pareto "
                  "k %.2f, %d gradient + %d density evaluation(s), %.2f s; log density at the "
@@ -527,7 +597,12 @@ class DADVIInit:
                      self._dadvi_options["optimizer"]], stop, float(res.elbo),
                  elbo_out, khat, self.init_report["grad_evals"], self.init_report["value_evals"],
                  self.init_report["seconds"], float(jnp.sum(candidate.log_prob)),
-                 f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 (f"; keeping the supplied {', '.join(fixed)}" if fixed else "")
+                 + _components_note(self))
+        if R > 1:
+            log.info("DADVI: %d restarts, objectives %s; read out restart %d", R,
+                     ", ".join(f"{v:.6g}" for v in self.init_report["elbo_starts"]),
+                     int(res.restart))
         if res.lr_capped:
             from ..vi.deterministic import lr_memory_gb
             log.info("DADVI: the exact Hessian over %d free coordinates would take about %.2g GiB, "
@@ -554,14 +629,16 @@ class _FreeTarget(NamedTuple):
     free: np.ndarray
     lanes: int
     full: Callable          # free vector -> (coordinate, sample or None) of one rung
-    logp: Callable          # free vector -> log density (traceable)
-    valid: Callable         # free vector -> bool: finite density and gradient
+    logp: Callable          # free vector -> the fit's log density (traceable)
+    valid: Callable         # free vector -> bool: finite fit density and gradient
     fixed: list
+    valid_full: Callable    # the same under the full target (the chain's): the start's test
 
 
 def _free_target(self, state, fixed) -> _FreeTarget:
     """The sample-space conditional of the free parameters given the fixed ones, on the base
-    posterior with the cold rung's labels (:class:`PathfinderInit`)."""
+    posterior with the cold rung's labels (:class:`PathfinderInit`); with ``init_components``, of
+    those components only (plus the chart Jacobian), and ``valid_full`` tests the full one."""
     model = self.model
     base = getattr(model, "base", model)
     lanes = int(getattr(model, "n_temperatures", 1))
@@ -576,18 +653,32 @@ def _free_target(self, state, fixed) -> _FreeTarget:
             return u, None
         return base.pin_fixed(coord0.at[free].set(u), sample0, fixed, h, idx)
 
-    def logp(u):
+    components = getattr(self, "_init_components", None)
+
+    def density(u, names):
         c, _ = full(u)
-        lp = base.log_prob_at_coordinate(c, h, idx, disc0)
+        if names is None:
+            lp = base.log_prob_at_coordinate(c, h, idx, disc0)
+        else:
+            sd = base.unpack_coordinate(c, h, idx, disc0)
+            lp = sum(base.log_prob_fns[k](sd) for k in names) + base.total_log_jacobian(
+                c, sd, h, idx)
         return lp - base.log_jacobian(c, h, idx, fixed) if fixed else lp
 
-    vg = jax.jit(jax.value_and_grad(logp))
+    def check(names):
+        vg = jax.jit(jax.value_and_grad(lambda u: density(u, names)))
 
-    def valid(u):
-        v, g = vg(u)
-        return bool(jnp.isfinite(v) & jnp.all(jnp.isfinite(g)))
+        def valid(u):
+            v, g = vg(u)
+            return bool(jnp.isfinite(v) & jnp.all(jnp.isfinite(g)))
+        return valid
 
-    return _FreeTarget(free, lanes, full, logp, valid, fixed)
+    def logp(u):
+        return density(u, components)
+
+    valid = check(components)
+    return _FreeTarget(free, lanes, full, logp, valid, fixed,
+                       valid if components is None else check(None))
 
 
 def _pi0_starts(self, target: _FreeTarget, key, count: int, who: str, fixed):
@@ -621,7 +712,7 @@ def _start_from_draws(self, state, target: _FreeTarget, candidates, fallback, wh
         if len(chosen) == target.lanes:
             break
         n_checked += 1
-        if target.valid(jnp.asarray(u)):
+        if target.valid_full(jnp.asarray(u)):
             chosen.append(jnp.asarray(u))
     if not chosen:
         log.warning("%s: no approximate draw has a finite density and gradient; starting at "
