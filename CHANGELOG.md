@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.23
 
 - **DADVI is the factory's default position initializer** (`spec.position_init = "dadvi"`, was
   `"uniform"`; a model with only discrete parameters keeps `"uniform"`, which draws its labels).
@@ -20,19 +20,21 @@
   the dense Hessian; variances along random directions 0.85-1.29 of exact; the draws sit at or
   below the posterior median.
 - **DADVI: 1000 trust-region iterations; restarts; initializers can fit some components.**
-  `max_iters` defaults to `None`: 1000 under trust_ncg, 5000 under L-BFGS. No x64 trust-region fit in the cluster
-  study took more than 735 iterations except reg_horseshoe's, which ran to 5000 at 0.54x a uniform
-  start's warmup; at 1000 its cost falls 6-24x (F -548/-470 against -503/-347). A new
-  `restarts` option (default 1) fits DADVI from several starts against the same fixed draws and
-  reads out the best objective (`dadvi` takes `x0` of shape `(R, n)`). On hmm_gaussian (8 seeds)
-  5 restarts left 0/8 chains in a local mode against 3/8, for 4.2x the init gradients; end to end,
-  gradients per unit of min ESS fell from 5.0k to 0.3k (mean). A new `components` option
+  `max_iters` defaults to `None`: 1000 under trust_ncg, 5000 under L-BFGS. No x64 trust-region fit
+  in the cluster study took more than 735 iterations except reg_horseshoe's, which ran to 5000 at
+  0.54x a uniform start's warmup; at 1000 its cost falls 6-24x (F -548/-470 against -503/-347). A
+  new `restarts` option (default 1) fits DADVI from several starts against the same fixed draws
+  and reads out the best objective (`dadvi` takes `x0` of shape `(R, n)`). On hmm_gaussian (8
+  seeds) 5 restarts left 0/8 chains in a local mode against 3/8, for 4.2x the init gradients; end
+  to end, gradients per unit of min ESS fell from 5.0k to 0.3k (mean). A new `components` option
   for Pathfinder, ADVI and DADVI fits only the named log-density components (e.g. the prior), as
   parallel tempering's `tempered`; the start must still be finite under the full target.
-- **DADVI trust-ncg: sounder stops.** The Newton-decrement stop could fire on a loose CG step along a stiff direction, far from the optimum: reg_horseshoe stopped at F -538 to -721 with |grad| 26, against L-BFGS's -498. A candidate is now re-solved tightly (with an early exit once its gain is clear) and also checked against the Cauchy point's gain. rho has a rounding guard (100 eps |F|), and the CG solves on the normalised gradient (float32 overflow).
-  - Local, 8 seeds: f32 "trust region" stops at the optimum went from 9 to 0 (hmm draws' ELBO -1795 -> -1721); f32 bci_small from the uniform start converges on 8/8 (was 6/8).
-  - reg_horseshoe reaches F -347 to -502 but runs to max_iters. kilpisjarvi's F improves.
-  - Cost: +4-90% HVPs on the converging targets.
+- **DADVI trust-ncg: sounder stops.** The Newton-decrement stop could fire on a loose CG step
+  along a stiff direction (reg_horseshoe stopped at F -538 to -721, |grad| 26); a candidate is now
+  re-solved tightly and checked against the Cauchy point's gain. `rho` has a rounding guard
+  (100 eps |F|), and CG solves on the normalised gradient (float32 overflow). Locally, 8 seeds:
+  f32 "trust region" stops at the optimum 9 -> 0, f32 bci_small from the uniform start converges
+  8/8 (was 6/8), reg_horseshoe reaches F -347 to -502; +4-90% Hessian-vector products.
 - **DADVI: trust-region Newton-CG by default (`optimizer="trust_ncg"`).** SciPy's `trust-ncg`,
   the paper's optimizer, with SciPy's defaults, ported to JAX and checked iterate for iterate
   against SciPy. Steihaug's CG over Hessian-vector products (new `mimcs.optim.trust_ncg`, counted
@@ -50,14 +52,15 @@
 - **DADVI: the exact Hessian only for a converged fit, under a memory budget; 5000 iterations;
   Pathfinder's first step; a PSIS fix.** From the initializer cluster study (2026-11-24). In 125
   of the 132 unconverged large-target fits, the exact `"lr"` read-out formed its Hessian (1-5 min,
-  3-6 GB) and then fell back. It is now formed only after a `rel_tol` stop
-  (`lr_skipped` otherwise), and only within `lr_max_gb` (default 1 GiB, about n = 2364 in float64,
-  estimated by `lr_memory_gb` at 6 dense `2n x 2n` matrices, as measured; `lr_capped` above it).
-  `max_iters` goes from 1000 to 5000: at 1000 every cscm and reg_horseshoe fit hit the cap, and
-  at 5000 cscm_observed converges. A new `init_log_sd` sets DADVI's starting log scale (default
-  0). Pathfinder takes L-BFGS-B's unit-length step when it holds no curvature pair (a departure
-  from Algorithm 7): every cscm path failed at iteration 0 (start gradient 2.9e20) and now runs.
-  `psis` returns `k = inf` instead of dividing by zero when the weights span hundreds of nats.
+  3-6 GB) and then fell back. It is now formed only after a `rel_tol` stop (`lr_skipped`
+  otherwise), and only within `lr_max_gb` (default 1 GiB, about n = 2364 in float64, estimated by
+  `lr_memory_gb` at 6 dense `2n x 2n` matrices, as measured; `lr_capped` above it). `max_iters`
+  goes from 1000 to 5000: at 1000 every cscm and reg_horseshoe L-BFGS fit hit the cap, and at 5000
+  cscm_observed converges (now L-BFGS's only; the trust region's is 1000, above). A new
+  `init_log_sd` sets DADVI's starting log scale (default 0). Pathfinder takes L-BFGS-B's
+  unit-length step when it holds no curvature pair (a departure from Algorithm 7): every cscm path
+  failed at iteration 0 (start gradient 2.9e20) and now runs. `psis` returns `k = inf` instead of
+  dividing by zero when the weights span hundreds of nats.
 
 - **ADVI learning-rate schedule and start scale.** Options for the cluster study's sweeps; the
   defaults are unchanged (bit-identical). `lr_schedule` (`"power"`: `(1 + t/lr_tau)^-lr_power`;
@@ -78,7 +81,8 @@
   (17x on eight schools; the exact Hessian adds up to 3x on irt/bci, still 1/3 of Pathfinder's
   there) and 7-100x cheaper than ADVI, with no neck start, healthy on kilpisjarvi (warmup
   divergences 2/16 vs ADVI 16/16) and bci (ls off 0/8 vs ADVI 4/8), and ESS per gradient at
-  Pathfinder's level. Not a default yet.
+  Pathfinder's level. (The trust region, the default read-out above the memory cap and the
+  default-initializer switch came later in this release, above.)
 
 - **Mean-field ADVI initializer (`position_init = "advi"`).** Plain variational inference, as an
   alternative and a control for Pathfinder: a diagonal normal over the free coordinates, fitted by
@@ -115,7 +119,8 @@
   PSIS matches `arviz_stats` to 1e-14. The covariance factors were checked against dense BFGS
   (1e-16) and `log q` against a dense normal density (1e-14) before the module was written. Two
   misprints in the paper (a reversed curvature filter, the Hessian's initial scale in place of the
-  inverse's) are not copied, and convergence is tested as in its L-BFGS-B implementation. `"uniform"` stays the default until a local study compares them.
+  inverse's) are not copied, and convergence is tested as in its L-BFGS-B implementation. Not the
+  default (the cluster study chose DADVI, above).
 
 - **Configurable initialization, and partially supplied starts.** `initialize()` keeps whatever
   `build(init=...)` supplied (`sampler.init_fixed`) and initializes only the rest. A dict `init`
