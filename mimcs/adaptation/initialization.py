@@ -517,6 +517,7 @@ class DADVIInit:
     as for :class:`PathfinderInit`; the fallback, if no draw is valid, is the fit's centroid.
     ``sampler.init_report`` records the optimizer, the iterations (accepted steps), the
     Hessian-vector products and capped CG solves (``trust_ncg``) and why the fit stopped, the
+    ``"lr_krylov"`` read-out's CG iterations, its slowest draw's (``krylov_iters``), the
     objective at the fit (``elbo``, in-sample) and the mean ``log p - log q`` of the draws
     (``elbo_out``), the read-out drawn from, Pareto k, distinct draws, evaluations (in the
     sampler's gradient-evaluation units) and wall time.
@@ -586,7 +587,7 @@ class DADVIInit:
             omega0=float(res.omega0), failed=int(failed),
             grad_evals=(int(res.n_grad) + n_checked) * units,
             value_evals=int(res.n_value) * units, seconds=time.perf_counter() - t0,
-            restarts=R, restart=int(res.restart),
+            restarts=R, restart=int(res.restart), krylov_iters=int(res.krylov_iters),
             elbo_starts=[float(v) for v in np.asarray(res.elbo_starts)],
             components=list(self._init_components) if self._init_components else None)
         log.info("initial position: DADVI (fixed-draw mean-field VI) over %d free coordinate(s): "
@@ -606,9 +607,14 @@ class DADVIInit:
         if res.lr_capped:
             from ..vi.deterministic import lr_memory_gb
             log.info("DADVI: the exact Hessian over %d free coordinates would take about %.2g GiB, "
-                     "over lr_max_gb %g; drew from the lr_lbfgs (secant) read-out",
-                     len(target.free),
-                     lr_memory_gb(len(target.free)), self._dadvi_options["lr_max_gb"])
+                     "over lr_max_gb %g; drew from the %s read-out", len(target.free),
+                     lr_memory_gb(len(target.free)), self._dadvi_options["lr_max_gb"],
+                     "lr_krylov (exact, bounded memory)"
+                     if self._dadvi_options["lr_solver"] == "auto" else "lr_lbfgs (secant)")
+        if READOUTS[int(res.readout)] == "lr_krylov":
+            log.info("DADVI: lr_krylov read-out: %d draw(s), up to %d CG iteration(s) each (no "
+                     "density: Pareto k and the draws' ELBO are not available)",
+                     len(candidates), int(res.krylov_iters))
         if failed:
             log.warning("DADVI: no step was possible from the start (stopped: %s); starting "
                         "near the start point", stop)

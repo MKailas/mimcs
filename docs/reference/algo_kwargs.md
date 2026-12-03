@@ -380,7 +380,11 @@ scale), `optimizer` `"trust_ncg"` (SciPy's trust-region Newton-CG, or `"lbfgs"`)
 `cg_max_iters` `None` (`2n`), `secant` `None` (the `"lr_lbfgs"` read-out's pairs: `"cg"`, `cg_pairs`
 `200` exact pairs from CG at the fit, under trust_ncg; `"steps"`, the fit's own, under L-BFGS) (`c1`,
 `c2`, `max_halvings` are L-BFGS's only) (the same names in
-brackets). The exact Hessian is formed only for a converged fit. `init_dadvi_restarts` `1`
+brackets). The exact Hessian is formed only for a converged fit. `lr_solver` `"dense"` (or
+`"krylov"`, or `"auto"`: dense within `lr_max_gb`, else `"krylov"`) draws `"lr"` exactly without
+forming the Hessian (read-out `"lr_krylov"`, by CG in bounded memory; no `log_q`), with
+`krylov_tol` `1e-3`, `krylov_max_iters` `1000` and `krylov_draws` `8` (each draw costs about 2k
+Hessian-vector products). `init_dadvi_restarts` `1`
 (`restarts`): fit from that many `U(-radius, radius)` starts against the same fixed draws and
 start from the best objective's fit (costs all of them).
 `PathfinderInit`, `ADVIInit`, `DADVIInit`: `init_components` `None` (`components`): the
