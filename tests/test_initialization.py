@@ -34,11 +34,19 @@ def _mala_accept_at(s, eps):
     return float(jnp.minimum(1.0, jnp.exp(log_alpha)))
 
 
+def _uniform(model, seed=0, init=None):
+    """A factory sampler with the uniform position initializer (DADVI is the default)."""
+    from mimcs.factory import analyze
+    spec = analyze(model)
+    spec.position_init = "uniform"
+    return spec.build(seed=seed, init=init)
+
+
 def test_uniform_init_draws_finite_density_coordinate_in_box():
     """The initial coordinate is in [-2, 2]^d, has finite density, and the state is
     self-consistent (sample maps back from the coordinate; log_prob matches)."""
     prob = correlated_gaussian(mean=[5.0, -3.0, 10.0], cov=np.diag([1.0, 4.0, 0.25]))
-    s = make_sampler(prob.model, seed=0)
+    s = _uniform(prob.model, seed=0)
     assert np.allclose(np.asarray(s.state.coordinate), 0.0)      # zeros before initialize()
     s.initialize()
 
@@ -57,7 +65,7 @@ def test_uniform_init_bounded_parameter_is_unconstrained():
     (log link); the mapped sample respects the bound."""
     model = Model([PositiveParameter("sig")],
                   {"lp": lambda p: -0.5 * jnp.sum(jnp.log(p["sig"]) ** 2) - jnp.sum(jnp.log(p["sig"]))})
-    s = make_sampler(model, seed=1).initialize()
+    s = _uniform(model, seed=1).initialize()
     assert np.all(np.abs(np.asarray(s.state.coordinate)) <= 2.0)   # unconstrained coordinate
     assert np.all(np.asarray(s.state.sample) > 0.0)                # positive sample
 
@@ -67,7 +75,7 @@ def test_uniform_init_retries_until_finite_density():
     model = Model([EuclideanParameter("x", (1,))],
                   {"lp": lambda p: jnp.where(jnp.abs(p["x"][0]) < 0.5, -0.5 * p["x"][0] ** 2,
                                              -jnp.inf)})
-    s = make_sampler(model, seed=0).initialize()
+    s = _uniform(model, seed=0).initialize()
     assert np.abs(float(s.state.coordinate[0])) < 0.5              # landed in the finite region
     assert np.isfinite(float(s.state.log_prob))
 
@@ -87,7 +95,7 @@ def test_uniform_init_retries_until_the_gradient_is_finite_too():
     assert np.isfinite(float(lp({"x": jnp.array([1.0])})))
     assert np.isnan(float(jax.grad(lambda x: lp({"x": x}))(jnp.array([1.0]))[0]))
     for seed in range(6):
-        s = make_sampler(model, seed=seed).initialize()
+        s = _uniform(model, seed=seed).initialize()
         assert float(s.state.coordinate[0]) < 0.0, seed               # landed where grad is finite
         assert all(np.all(np.isfinite(np.asarray(g))) for g in s.state.potential_grads.values())
 
@@ -153,9 +161,10 @@ def test_init_mixins_compose_with_hmc():
 # bit-identity of the default path                                            #
 # --------------------------------------------------------------------------- #
 
-def test_default_initialize_is_bit_identical_to_the_golden_capture():
-    """Nothing supplied and no evidence: ``initialize()`` starts from exactly the coordinate,
-    labels and step size it did before initialization became configurable.
+def test_uniform_initialize_is_bit_identical_to_the_golden_capture():
+    """Nothing supplied and no evidence: the uniform ``initialize()`` (the default until DADVI
+    replaced it) starts from exactly the coordinate, labels and step size it did before
+    initialization became configurable.
 
     The golden file was written by ``tests/_golden_init_capture.py`` on the unmodified code (and
     this test passed there too), so a change that shifts the default start --- a re-ordered draw,
@@ -305,10 +314,10 @@ def test_partial_init_keeps_the_supplied_values_and_draws_exactly_the_rest():
     CONTROL: the unfixed run's ``sigma`` is not 3.0, so "kept" is not vacuous.
     """
     m = _parent_model()
-    fixed = analyze(m).build(seed=3, init={"sigma": 3.0})
+    fixed = _uniform(m, seed=3, init={"sigma": 3.0})
     assert fixed.init_fixed == {"sigma"}
     fixed.initialize()
-    free = analyze(m).build(seed=3).initialize()
+    free = _uniform(m, seed=3).initialize()
     assert _slice(m, "sigma", fixed.state.sample)[0] == np.float32(3.0)
     assert _slice(m, "sigma", free.state.sample)[0] != np.float32(3.0)
     for n in ("x", "m"):
@@ -329,7 +338,7 @@ def test_a_fixed_child_of_a_drawn_parent_stays_put_and_in_support():
         analyze(m).build(init={"x": [0.9, 1.2, 0.4]})
     x0 = np.asarray([0.9, 0.6, 0.4], np.float32)
     for seed in range(4):
-        s = analyze(m).build(seed=seed, init={"x": x0}).initialize()
+        s = _uniform(m, seed=seed, init={"x": x0}).initialize()
         assert np.array_equal(_slice(m, "x", s.state.sample), x0)
         assert _slice(m, "sigma", s.state.sample)[0] > x0.max()
         assert np.isfinite(float(s.state.log_prob))
@@ -383,11 +392,11 @@ def test_a_spec_pickled_before_the_init_slots_existed_still_builds():
     with pytest.raises(AttributeError):                         # non-vacuous: really missing
         old.position_init_params
     spec = pickle.loads(pickle.dumps(old))
-    assert (spec.position_init, spec.position_init_params) == ("uniform", {})
+    assert (spec.position_init, spec.position_init_params) == ("dadvi", {})   # today's default
     assert (spec.step_size_init, spec.step_size_init_params) == ("line_search", {})
     assert spec.metric_regression == {}
     spec.model = narrow
-    assert "uniform + line_search" in str(spec)
+    assert "dadvi + line_search" in str(spec)
     spec.build(seed=0).initialize()
 
 
@@ -397,6 +406,7 @@ def test_init_slot_options_reach_the_mixins_and_are_validated():
     keys all raise."""
     prob = correlated_gaussian(mean=[0.0, 0.0, 0.0], cov=np.eye(3))
     spec = analyze(prob.model)
+    spec.position_init = "uniform"                   # (DADVI, the default, fits past the box)
     spec.position_init_params = {"radius": 0.25}
     spec.step_size_init_params = {"target_accept": 0.99}
     s = spec.build(seed=0)

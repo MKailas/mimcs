@@ -196,8 +196,9 @@ class SamplerSpec:
     #: :mod:`mimcs.adaptation._ema`) averages it a second time.
     mass_adapt: str | None = "score"
 
-    #: how ``sampler.initialize()`` sets the starting **position**: ``"uniform"`` (default,
-    #: :class:`~mimcs.adaptation.UniformInit` --- a ``U(-radius, radius)`` draw of the coordinate,
+    #: how ``sampler.initialize()`` sets the starting **position**: ``"dadvi"`` (default, see below;
+    #: a model with only discrete parameters gets ``"uniform"``) | ``"uniform"``
+    #: (:class:`~mimcs.adaptation.UniformInit` --- a ``U(-radius, radius)`` draw of the coordinate,
     #: and the Gibbs sweep's uniform draw of the labels) | ``None`` (keep the position ``build``
     #: started from: ``init=``, else the evidence warm start, else the model's default point ---
     #: labels included) | ``"pathfinder"`` / ``"multipath"`` (:class:`~mimcs.adaptation.
@@ -208,8 +209,12 @@ class SamplerSpec:
     #: slot, so none can stack on the uniform draw. Whichever it is, it keeps the parameters
     #: ``build(init=...)`` supplied (``sampler.init_fixed``) and initializes only the rest.
     #: ``warm_start_init_rule`` sets ``None`` when the evidence carries draws, so a warm start
-    #: survives ``initialize()``.
-    position_init: str | None = "uniform"
+    #: survives ``initialize()``. DADVI became the default after the initializer cluster study
+    #: (2026-11/12, ``tests/experiments/writeups/dadvi_init.md``): it removed the uniform start's
+    #: collapses (bci, kilpisjarvi, bci_small, horseshoe in float32: 0 frozen chains against 3-5
+    #: of 8) at parity elsewhere; a multimodal target can inherit a local optimum (hmm: 3-6/8,
+    #: ``restarts`` helps), and above ``lr_max_gb`` the default read-out's starts are too central.
+    position_init: str | None = "dadvi"
 
     #: the position initializer's options --- for ``"uniform"``: ``{"radius": 2.0,
     #: "max_tries": 100}``; for ``"pathfinder"`` those (the start box) plus the paper's
@@ -428,7 +433,8 @@ def default_spec(model, evidence=None) -> SamplerSpec:
     return SamplerSpec(
         model=model, base="nuts", blocks=blocks, discrete=discrete, integrator="leapfrog",
         step_size=0.5, adapt_step_size=True, mass_adapt="score", centering=False,
-        position_init="uniform", step_size_init="line_search",
+        # DADVI fits the continuous coordinates; a model with none has only labels to draw
+        position_init="dadvi" if model.coord_dim else "uniform", step_size_init="line_search",
         terminate="classifier", evidence=evidence,
         rationale=["default: NUTS + score-covariance mass + Robbins--Monro step size "
                    "+ classifier warmup termination"])

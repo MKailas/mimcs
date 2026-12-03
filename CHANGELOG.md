@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **DADVI is the factory's default position initializer** (`spec.position_init = "dadvi"`, was
+  `"uniform"`; a model with only discrete parameters keeps `"uniform"`, which draws its labels).
+  From the initializer cluster study (17 targets, 8 seeds, x64 and float32): in float32 the
+  uniform start left frozen chains on bci_small (5/8), kilpisjarvi (4/8), bci (4/8 per species),
+  reg_horseshoe (3/8) and bci under PT, where DADVI left none, at parity elsewhere. Caveats: a
+  multimodal target can inherit a local optimum (hmm_gaussian 3-6/8; `restarts` helps), and above
+  `lr_max_gb` the `"lr_lbfgs"` read-out's starts are too central (`lr_solver="auto"` fixes that at
+  extra cost). The Krylov read-out and the L-BFGS optimizer stay options.
 - **DADVI: the exact LR read-out in bounded memory (`lr_solver`).** Above `lr_max_gb` the
   `"lr"` read-out fell back to the secant `"lr_lbfgs"`, whose draws on bci and cscm_imputed all
   sit above the posterior's 95% log-density quantile. `lr_solver="krylov"` (or `"auto"`, above the
