@@ -18,7 +18,7 @@ obliged to share an update rule with its neighbours than a coordinate block is t
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 
 
 @dataclass
@@ -196,6 +196,60 @@ class SamplerSpec:
     #: :mod:`mimcs.adaptation._ema`) averages it a second time.
     mass_adapt: str | None = "score"
 
+    #: how ``sampler.initialize()`` sets the starting **position**: ``"dadvi"`` (default, see below;
+    #: a model with only discrete parameters gets ``"uniform"``) | ``"uniform"``
+    #: (:class:`~mimcs.adaptation.UniformInit` --- a ``U(-radius, radius)`` draw of the coordinate,
+    #: and the Gibbs sweep's uniform draw of the labels) | ``None`` (keep the position ``build``
+    #: started from: ``init=``, else the evidence warm start, else the model's default point ---
+    #: labels included) | ``"pathfinder"`` / ``"multipath"`` (:class:`~mimcs.adaptation.
+    #: PathfinderInit` --- a draw from single- / multi-path Pathfinder's normal approximation,
+    #: Zhang et al. 2022) | ``"advi"`` (:class:`~mimcs.adaptation.ADVIInit` --- a draw from a
+    #: mean-field ADVI fit by Adam) | ``"dadvi"`` (:class:`~mimcs.adaptation.DADVIInit` --- a draw
+    #: from a fixed-draw mean-field ELBO fit by trust-region Newton-CG, Giordano et al. 2024); one
+    #: slot, so none can stack on the uniform draw. Whichever it is, it keeps the parameters
+    #: ``build(init=...)`` supplied (``sampler.init_fixed``) and initializes only the rest.
+    #: ``warm_start_init_rule`` sets ``None`` when the evidence carries draws, so a warm start
+    #: survives ``initialize()``. DADVI became the default after the initializer cluster study
+    #: (2026-11/12, ``tests/experiments/writeups/dadvi_init.md``): it removed the uniform start's
+    #: collapses (bci, kilpisjarvi, bci_small, horseshoe in float32: 0 frozen chains against 3-5
+    #: of 8) at parity elsewhere; a multimodal target can inherit a local optimum (hmm: 3-6/8,
+    #: ``restarts`` helps), and above ``lr_max_gb`` the default read-out's starts are too central.
+    position_init: str | None = "dadvi"
+
+    #: the position initializer's options --- for ``"uniform"``: ``{"radius": 2.0,
+    #: "max_tries": 100}``; for ``"pathfinder"`` those (the start box) plus the paper's
+    #: ``history`` 6, ``max_iters`` 1000, ``rel_tol`` 1e-13, ``elbo_draws`` 5, ``draws`` 100,
+    #: ``c1`` 1e-4, ``c2`` 0.9, ``max_halvings`` 30 and ``patience`` None; for ``"multipath"``
+    #: also ``num_paths`` 20 and ``resample`` 100; for ``"advi"`` the start box plus
+    #: ``elbo_draws`` 5, ``learning_rate`` 1e-3, ``b1`` 0.9, ``b2`` 0.999, ``eps`` 1e-8,
+    #: ``max_iters`` 10000, ``patience`` 2000 and ``draws`` 100; for ``"dadvi"`` the start box plus
+    #: ``elbo_draws`` 5, ``standardize`` False, ``covariance`` "lr" (or "lr_lbfgs" / "diag"),
+    #: ``history`` 6, ``max_iters`` None (1000 under trust_ncg, 5000 under L-BFGS), ``rel_tol``
+    #: 1e-9, ``c1`` 1e-4, ``c2`` 0.9,
+    #: ``max_halvings`` 30, ``draws`` 100, ``lr_max_gb`` 1.0, ``init_log_sd`` 0, ``optimizer``
+    #: "trust_ncg" (or "lbfgs"), ``initial_trust_radius`` 1, ``max_trust_radius`` 1000,
+    #: ``trust_eta`` 0.15, ``gtol`` 1e-4, ``cg_max_iters`` None, ``secant`` None, ``cg_pairs``
+    #: 200, ``lr_solver`` "dense" (or "krylov" / "auto": "lr" drawn by CG in bounded memory)
+    #: with ``krylov_tol`` 1e-3, ``krylov_max_iters`` 1000 and ``krylov_draws`` 8, and
+    #: ``restarts`` 1 (fits from that many starts, the best read out). ``"pathfinder"``,
+    #: ``"multipath"``, ``"advi"`` and ``"dadvi"`` also take ``components`` None: the model's
+    #: log-density components the fit sums (e.g. the prior alone), as ``tempering_params``'
+    #: ``tempered``; None, all.
+    #: Unknown keys raise, and so do options for a ``None`` slot.
+    position_init_params: dict = field(default_factory=dict)
+
+    #: how ``sampler.initialize()`` sets the starting **step size**, independently of the
+    #: position: ``"line_search"`` (default, :class:`~mimcs.adaptation.StepSizeLineSearch` ---
+    #: halve ``step_size`` until a single-leapfrog acceptance reaches a target) | ``None`` (start
+    #: warmup from ``step_size`` as it is). It runs after the position initializer, at the position
+    #: that one chose.
+    step_size_init: str | None = "line_search"
+
+    #: the step-size initializer's options --- for ``"line_search"``: ``{"target_accept": 0.9,
+    #: "step_size_min": 1e-6, "max_halvings": 60}`` (its start is ``step_size``). Unknown keys
+    #: raise, and so do options for a ``None`` slot.
+    step_size_init_params: dict = field(default_factory=dict)
+
     #: :class:`~mimcs.adaptation.RobustCenteringAdaptation` (opt-in, off by default: it only acts
     #: on ``centered=True`` params, and was measured to destabilize a fragile far-from-mode
     #: adaptation).
@@ -276,6 +330,7 @@ class SamplerSpec:
                          + (", ".join(str(d) for d in self.discrete) or "(none)")
                          + (f"; {self.discrete_scan} scan" if self.discrete_scan != "systematic"
                             else ""))
+        lines.append(f"  initialize()   {self._init_summary()}")
         lines.append(f"  terminate      {self.terminate or 'off'}")
         if self.centering:
             lines.append("  centering      on")
@@ -283,8 +338,7 @@ class SamplerSpec:
             lines.append(f"  tempering      {self.tempering_params}")
         if self.block_override is not None:
             lines.append(f"  block override {self.block_override}")
-        # getattr: a spec pickled before this field existed unpickles without it
-        if getattr(self, "metric_regression", None):
+        if self.metric_regression:
             lines.append(f"  metric regr.   {self.metric_regression}")
         if self.algo_kwargs:
             lines.append(f"  algo_kwargs    {self.algo_kwargs}")
@@ -301,8 +355,48 @@ class SamplerSpec:
                          r" --- print(*spec.rationale, sep=chr(10))")
         return "\n".join(lines)
 
+    def __setstate__(self, state: dict) -> None:
+        """Unpickle, giving any field added since the pickle was written its default.
+
+        A pickled spec (the bci harness keeps each round-2 spec) otherwise unpickles without the
+        newer fields, and ``build`` fails on the first one it reads.
+        """
+        for f in fields(self):
+            if f.name not in state:
+                if f.default is not MISSING:
+                    state[f.name] = f.default
+                elif f.default_factory is not MISSING:
+                    state[f.name] = f.default_factory()
+        self.__dict__.update(state)
+
+    def _init_summary(self) -> str:
+        """What ``initialize()`` will do, e.g. ``uniform(radius=1) + line_search``."""
+        def one(kind, params):
+            opts = ", ".join(f"{k}={v:g}" if isinstance(v, (int, float)) else f"{k}={v!r}"
+                             for k, v in params.items())
+            return kind + (f"({opts})" if opts else "")
+        parts = [one(self.position_init, self.position_init_params) if self.position_init
+                 else "position as built"]
+        if self.base != "static":
+            parts.append(one(self.step_size_init, self.step_size_init_params)
+                         if self.step_size_init else "step size as set")
+        return " + ".join(parts)
+
     def build(self, *, seed: int = 0, init=None, buffer_size=None):
         """Instantiate the sampler this spec describes.
+
+        ``init`` is the starting position, and what it names is **kept** by ``initialize()``:
+
+        * a ``{name: value}`` dict --- partial is fine, and it may name discrete parameters. The
+          named parameters are fixed; the rest start from the evidence warm start if there is one
+          (re-charted under any named parent, so they stay in support), else from the model's
+          default point. A value outside its support raises here.
+        * a flat ambient array --- every continuous parameter is fixed (an array carries no
+          labels).
+        * ``None`` --- nothing is fixed; the warm start or default point is used.
+
+        ``sampler.init_fixed`` reports the fixed set, and ``spec.position_init`` /
+        ``spec.step_size_init`` say what ``initialize()`` does with the rest.
 
         ``buffer_size`` sizes the RNG buffer (:class:`~mimcs.rng.RNGBuffer`); ``None`` leaves it to
         ``algo_kwargs`` or the default. Note it is **not** stream-neutral --- see ``build_sampler``.
@@ -339,6 +433,8 @@ def default_spec(model, evidence=None) -> SamplerSpec:
     return SamplerSpec(
         model=model, base="nuts", blocks=blocks, discrete=discrete, integrator="leapfrog",
         step_size=0.5, adapt_step_size=True, mass_adapt="score", centering=False,
+        # DADVI fits the continuous coordinates; a model with none has only labels to draw
+        position_init="dadvi" if model.coord_dim else "uniform", step_size_init="line_search",
         terminate="classifier", evidence=evidence,
         rationale=["default: NUTS + score-covariance mass + Robbins--Monro step size "
                    "+ classifier warmup termination"])

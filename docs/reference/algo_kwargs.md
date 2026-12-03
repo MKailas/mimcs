@@ -354,9 +354,51 @@ on a bounded support and `[−10, log 2²⁰]` on an open one; the floor is the 
 
 ## Initialization
 
-Inert unless `sampler.initialize()` is called. `UniformInit`: `init_radius` `2.0`,
-`init_max_tries` `100`. `StepSizeLineSearch`: `step_size` `0.5`, `init_target_accept` `0.9`,
-`init_step_size_min` `1e-6`, `init_step_size_max_halvings` `60`.
+Inert unless `sampler.initialize()` is called. **On a factory spec these are not
+`algo_kwargs`**: set them through `spec.position_init_params` / `spec.step_size_init_params`
+(the names in brackets), and the factory refuses the raw keys below. They are the kwargs for a
+hand-built sampler.
+
+`UniformInit`: `init_radius` `2.0` (`radius`), `init_max_tries` `100` (`max_tries`).
+`PathfinderInit`: `init_radius`, `init_max_tries` (the start box, as above);
+`init_pathfinder_paths` `1` (`num_paths`; the factory sets 1 for `"pathfinder"`, 20 for
+`"multipath"`), `init_pathfinder_resample` `100` (`resample`), and `init_pathfinder_<option>` for
+`history` `6`, `max_iters` `1000`, `rel_tol` `1e-13`, `elbo_draws` `5`, `draws` `100`, `c1`
+`1e-4`, `c2` `0.9`, `max_halvings` `30`, `patience` `None` (the same names in brackets).
+`ADVIInit`: `init_radius`, `init_max_tries` (the start box, as above), and `init_advi_<option>`
+for `elbo_draws` `5`, `learning_rate` `1e-3`, `b1` `0.9`, `b2` `0.999`, `eps` `1e-8`, `max_iters`
+`10000`, `patience` `2000`, `draws` `100`, `lr_schedule` `"constant"` (or `"power"`: `lr_tau` `100`,
+`lr_power` `0.5`; `"cosine"` over `max_iters`: `lr_final` `1e-2`), `init_log_sd` `0` (the same names
+in brackets).
+`DADVIInit`: `init_radius`, `init_max_tries` (the start box, as above), and `init_dadvi_<option>`
+for `elbo_draws` `5` (at least 2), `standardize` `False`, `covariance` `"lr"` (or `"lr_lbfgs"`, `"diag"`),
+`history` `6`, `max_iters` `None` (1000 under trust_ncg, 5000 under L-BFGS), `rel_tol` `1e-9`, `c1` `1e-4`, `c2` `0.9`, `max_halvings` `30`,
+`draws` `100`, `lr_max_gb` `1.0` (the exact Hessian's memory budget in GiB, about n = 2364 in
+float64; above it `"lr"` uses `"lr_lbfgs"`; `None`, no cap), `init_log_sd` `0` (the start's log
+scale), `optimizer` `"trust_ncg"` (SciPy's trust-region Newton-CG, or `"lbfgs"`) with
+`initial_trust_radius` `1`, `max_trust_radius` `1000`, `trust_eta` `0.15`, `gtol` `1e-4`,
+`cg_max_iters` `None` (`2n`), `secant` `None` (the `"lr_lbfgs"` read-out's pairs: `"cg"`, `cg_pairs`
+`200` exact pairs from CG at the fit, under trust_ncg; `"steps"`, the fit's own, under L-BFGS) (`c1`,
+`c2`, `max_halvings` are L-BFGS's only) (the same names in
+brackets). The exact Hessian is formed only for a converged fit. `lr_solver` `"dense"` (or
+`"krylov"`, or `"auto"`: dense within `lr_max_gb`, else `"krylov"`) draws `"lr"` exactly without
+forming the Hessian (read-out `"lr_krylov"`, by CG in bounded memory; no `log_q`), with
+`krylov_tol` `1e-3`, `krylov_max_iters` `1000` and `krylov_draws` `8` (each draw costs about 2k
+Hessian-vector products). `init_dadvi_restarts` `1`
+(`restarts`): fit from that many `U(-radius, radius)` starts against the same fixed draws and
+start from the best objective's fit (costs all of them).
+`PathfinderInit`, `ADVIInit`, `DADVIInit`: `init_components` `None` (`components`): the
+log-density components the fit's target sums (e.g. a model's prior alone, if it is split into a
+prior and a likelihood); `None`, all. The start must still be finite under the full target. The
+counterpart of parallel tempering's `tempered`.
+`StepSizeLineSearch`: `step_size` `0.5` (the start; `spec.step_size`), `init_target_accept` `0.9`
+(`target_accept`), `init_step_size_min` `1e-6` (`step_size_min`), `init_step_size_max_halvings`
+`60` (`max_halvings`).
+
+Every sampler: `init_fixed` `None` --- the parameters (continuous or discrete) whose supplied start
+`initialize()` keeps; `None` means the keys of a dict `init_position`, or nothing for an array. The
+factory sets it from `build(init=...)`. Gibbs sweep: `init_labels` `True` --- draw the starting
+labels in `initialize()`; the factory sets it to `spec.position_init is not None`.
 
 ---
 
