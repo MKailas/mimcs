@@ -413,6 +413,9 @@ def test_a_discrete_only_model_gets_the_static_base_and_samples_exactly():
     spec = analyze(m)
     assert spec.base == "static"
     assert spec.blocks == [] and spec.mass_adapt is None and not spec.adapt_step_size
+    # DADVI (the default) has no continuous coordinate to fit here: the labels are drawn uniformly
+    cont = Model([EuclideanParameter("x")], {"p": lambda v: -0.5 * v["x"] ** 2})
+    assert spec.position_init == "uniform" and analyze(cont).position_init == "dadvi"
 
     s = spec.build(seed=0)
     assert "StaticContinuous" in _mro(s) and "NUTS" not in _mro(s)
@@ -427,6 +430,8 @@ def test_a_discrete_only_model_gets_the_static_base_and_samples_exactly():
     assert np.max(np.abs(emp - exact)) < 0.012, (emp, exact)
     # ... and the oracle is not vacuous: a mis-scaled one must fail the same threshold
     assert np.max(np.abs(emp - np.roll(exact, 1))) > 0.012
+    # with evidence draws the warm start still wins
+    assert analyze(m, s).position_init is None
 
 
 def test_the_static_base_refuses_what_it_cannot_do():

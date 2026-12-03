@@ -67,20 +67,28 @@ def golden_cases():
         return Model([], {"p": lambda v: jnp.dot(w, v["z"].astype(float))},
                      discrete_parameters=[IntegerParameter("z", (3,), lower=0, upper=1)])
 
+    def uniform(model, seed):
+        """The factory with the uniform position initializer (the default until 2026-12, which
+        this capture pins: DADVI is the default now)."""
+        spec = analyze(model)
+        spec.position_init = "uniform"
+        return spec.build(seed=seed)
+
     def pt_factory():
         spec = analyze(mixture())
+        spec.position_init = "uniform"
         spec.base = "pt_nuts"
         spec.tempering_params = {"n_temperatures": 3}
         return spec.build(seed=4)
 
     gibbs_only = make_sampler_class(SystematicScanMetropolisWithinGibbs, StaticContinuous)
     return {
-        "gaussian": lambda: make_sampler(gaussian(), seed=0).initialize(),
-        "gaussian_s7": lambda: make_sampler(gaussian(), seed=7).initialize(),
-        "narrow": lambda: make_sampler(narrow(), seed=0).initialize(),
-        "bounded": lambda: make_sampler(bounded(), seed=3).initialize(),
-        "mixture": lambda: make_sampler(mixture(), seed=1).initialize(),
-        "binary_factory": lambda: make_sampler(binary_only(), seed=2).initialize(),
+        "gaussian": lambda: uniform(gaussian(), 0).initialize(),
+        "gaussian_s7": lambda: uniform(gaussian(), 7).initialize(),
+        "narrow": lambda: uniform(narrow(), 0).initialize(),
+        "bounded": lambda: uniform(bounded(), 3).initialize(),
+        "mixture": lambda: uniform(mixture(), 1).initialize(),
+        "binary_factory": lambda: uniform(binary_only(), 2).initialize(),
         "binary_hand": lambda: gibbs_only(binary_only(), binary_only().default_sample(),
                                           seed=5).initialize(),
         "pt_hand": lambda: parallel_tempering(mixture(), n_temperatures=3, seed=6).initialize(),

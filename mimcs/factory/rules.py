@@ -696,8 +696,9 @@ def discrete_only_base_rule(spec, evidence, model) -> list[Proposal]:
     alone and lets the Gibbs sweep compose over it. The step size and the mass have nothing to act
     on either, so they are turned off in the same breath --- one rule, five slots (the step-size
     initializer is the fifth), rather than five places that each have to remember the
-    zero-dimensional case. ``position_init`` stays: the labels are this model's whole position,
-    and the uniform initializer is what draws them.
+    zero-dimensional case. ``position_init`` stays: ``default_spec`` already gives such a model
+    ``"uniform"`` (DADVI has no continuous coordinate to fit), and the labels are this model's whole
+    position, which the uniform initializer draws.
 
     Warmup termination is deliberately **left on**: a discrete parameter's features are real
     features, and a chain still reassigning labels is not mixed, whatever the (absent) continuous
