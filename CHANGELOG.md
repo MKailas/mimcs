@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **DADVI: the exact LR read-out in bounded memory (`lr_solver`).** Above `lr_max_gb` the
+  `"lr"` read-out fell back to the secant `"lr_lbfgs"`, whose draws on bci and cscm_imputed all
+  sit above the posterior's 95% log-density quantile. `lr_solver="krylov"` (or `"auto"`, above the
+  budget only; default `"dense"`, unchanged) draws `"lr"` exactly without forming the Hessian:
+  `J^T H^-1/2 eps` by two-pass CG/Lanczos on the fit's diagonally scaled Hessian (read-out
+  `"lr_krylov"`, `krylov_draws` 8, no `log_q`). On bci 10 m (n = 5019): 126-260 CG iterations per
+  draw, 8 draws in 36-78 s against a 130-225 s fit, about 1-1.75 GB in all against 4-6 GB more for
+  the dense Hessian; variances along random directions 0.85-1.29 of exact; the draws sit at or
+  below the posterior median.
 - **DADVI: 1000 trust-region iterations; restarts; initializers can fit some components.**
   `max_iters` defaults to `None`: 1000 under trust_ncg, 5000 under L-BFGS. No x64 trust-region fit in the cluster
   study took more than 735 iterations except reg_horseshoe's, which ran to 5000 at 0.54x a uniform

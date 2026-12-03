@@ -19,8 +19,9 @@ from mimcs import config
 from mimcs.factory import analyze
 from mimcs.model import EuclideanParameter, IntegerParameter, Model, PositiveParameter
 from mimcs.vi import dadvi, single_path
-from mimcs.vi.deterministic import (READOUTS, STOP_REASONS, _factors, _init, _objective,
-                                    _pattern, _readout, _step, dadvi_options, lr_memory_gb)
+from mimcs.vi.deterministic import (READOUTS, STOP_REASONS, _factors, _init, _inv_sqrt_cg,
+                                    _lr_exact, _objective, _pattern, _readout, _step,
+                                    dadvi_options, lr_memory_gb)
 
 
 @pytest.fixture
@@ -138,7 +139,7 @@ def test_the_readout_log_q_is_the_sandwiched_normal(x64):
     c = jax.lax.while_loop(lambda c: c.stop == 0, lambda c: _step(vg, c, **step),
                            _init(vg, jnp.zeros(n), opts["history"]))
     assert int(c.stop) != 0 and int(c.k) > 5
-    phi, log_p, log_q, center, readout = _readout(lp, c, g, jax.random.PRNGKey(6),
+    phi, log_p, log_q, center, readout, _ = _readout(lp, c, g, jax.random.PRNGKey(6),
                                                   covariance="lr_lbfgs", draws=50)
     beta, gamma = (np.asarray(a) for a in _factors(c.alpha, c.PS, c.PZ, c.pmask))
     sd = np.exp(np.asarray(c.eta[n:]))
@@ -149,7 +150,7 @@ def test_the_readout_log_q_is_the_sandwiched_normal(x64):
     assert READOUTS[int(readout)] == "lr_lbfgs" and 2 * opts["history"] > n   # thin-QR branch
     np.testing.assert_allclose(np.asarray(log_q), want, atol=1e-8)
     np.testing.assert_allclose(np.asarray(log_p), np.asarray(jax.vmap(lp)(phi)))
-    phi, _, log_q, _, _ = _readout(lp, c, g, jax.random.PRNGKey(6), covariance="diag", draws=50)
+    phi, _, log_q, _, _, _ = _readout(lp, c, g, jax.random.PRNGKey(6), covariance="diag", draws=50)
     want = ss.norm(np.asarray(c.eta[:n]), sd).logpdf(np.asarray(phi)).sum(1)
     np.testing.assert_allclose(np.asarray(log_q), want, atol=1e-8)
 
@@ -189,7 +190,7 @@ def test_a_non_positive_definite_hessian_falls_back():
     F = _objective(lp, g)
     vg = jax.value_and_grad(F)
     c = _init(vg, jnp.zeros(3), 6)._replace(stop=jnp.asarray(STOP_REASONS.index("tolerance")))
-    *_, readout = _readout(lp, c, g, jax.random.PRNGKey(1), covariance="lr", draws=10, F=F)
+    *_, readout, _ = _readout(lp, c, g, jax.random.PRNGKey(1), covariance="lr", draws=10, F=F)
     assert READOUTS[int(readout)] == "lr_lbfgs"
 
 
@@ -394,6 +395,85 @@ def test_over_the_memory_budget_lr_uses_the_lbfgs_readout():
     for bad in (float("nan"), True):
         with pytest.raises(ValueError, match="init_log_sd must be"):
             dadvi_options({"init_log_sd": bad})
+
+
+def test_cg_gives_the_inverse_square_root(x64):
+    """``_inv_sqrt_cg`` (two-pass CG/Lanczos, no stored basis) against eigh's ``A^-1/2 b``, for a
+    well-conditioned and an ill-conditioned (1e4; CG past the dimension, after the iterates lose
+    orthogonality) matrix, rows of a batch alike: a vmapped version was 6-19% wrong on the second
+    (the passes rounded differently by a row's batch position). CONTROL: an indefinite matrix is
+    flagged, and a cap below convergence reports ``k = max_iters``."""
+    rng = np.random.default_rng(0)
+    for m, cond, tol in ((30, 1e2, 1e-4), (60, 1e4, 1e-4)):
+        Q, _ = np.linalg.qr(rng.normal(size=(m, m)))
+        lam = np.exp(np.linspace(0.0, np.log(cond), m))
+        A = jnp.asarray(Q @ np.diag(lam) @ Q.T)
+        B = jnp.asarray(rng.normal(size=(3, m)))
+        Z, k, ok = _inv_sqrt_cg(lambda v: A @ v, B, 20 * m, tol)
+        exact = (Q @ ((Q.T @ np.asarray(B).T) / np.sqrt(lam)[:, None])).T
+        err = np.linalg.norm(np.asarray(Z) - exact, axis=1) / np.linalg.norm(exact, axis=1)
+        assert bool(jnp.all(ok)) and np.all(np.asarray(k) < 20 * m) and np.max(err) < 1e-4
+    _, k, _ = _inv_sqrt_cg(lambda v: A @ v, B, 5, 1e-8)
+    assert np.all(np.asarray(k) == 5)                        # control: capped, reported as such
+    lam[0] = -1.0
+    A = jnp.asarray(Q @ np.diag(lam) @ Q.T)
+    _, _, ok = _inv_sqrt_cg(lambda v: A @ v, B, 20 * m, 1e-8)
+    assert not bool(jnp.any(ok))                             # control: indefinite
+
+
+def test_the_krylov_readout_draws_the_exact_lr_covariance(x64):
+    """``lr_solver="krylov"`` draws ``N(center, J^T H^-1 J)`` without forming ``H``: on eight
+    schools (non-Gaussian, 10-d) the squared Mahalanobis distances of its draws under the dense
+    read-out's covariance average ``n`` (chi^2_n; s.e. 0.07 at 4000 draws). CONTROL: the fitted
+    diagonal normal's draws miss it by far. The draws' ``log_q`` is NaN, and the products are
+    counted."""
+    x0, key = jnp.zeros(10), jax.random.PRNGKey(0)
+    opts = dict(draws=4000)
+    kr = dadvi(_eight_schools, x0, key, lr_solver="krylov", krylov_tol=1e-6, krylov_draws=4000,
+               **opts)
+    dense = dadvi(_eight_schools, x0, key, **opts)
+    assert READOUTS[int(kr.readout)] == "lr_krylov" and READOUTS[int(dense.readout)] == "lr"
+    assert int(kr.krylov_iters) > 0 and int(dense.krylov_iters) == 0
+    assert np.all(np.isnan(np.asarray(kr.log_q))) and not bool(kr.lr_failed)
+    np.testing.assert_allclose(np.asarray(kr.center), np.asarray(dense.center))
+    g = _pattern_of(key, 5, 10)
+    F = _objective(_eight_schools, jnp.asarray(g))
+    eta = jnp.concatenate([dense.mean, dense.log_sd])
+    Ls, _ = _lr_exact(F, eta, jnp.exp(dense.log_sd) * jnp.mean(jnp.asarray(g), axis=0))
+    Ls = np.asarray(Ls)
+
+    def d2(x):
+        w = np.linalg.solve(Ls, (np.asarray(x) - np.asarray(dense.center)).T)
+        return np.mean(np.sum(w * w, axis=0))
+    assert abs(d2(kr.draws) - 10.0) < 0.3
+    assert abs(d2(dense.draws) - 10.0) < 0.3                       # the dense read-out alike
+    diag = dadvi(_eight_schools, x0, key, covariance="diag", **opts)
+    assert abs(d2(diag.draws) - 10.0) > 3.0                        # control
+    # cost: the fit's own products, plus two CG passes of every draw to the slowest one's count
+    assert int(kr.n_hvp) - int(dense.n_hvp) == 2 * 4000 * int(kr.krylov_iters)
+
+
+def test_lr_solver_auto_uses_krylov_over_the_memory_budget_and_options_are_validated(x64):
+    """``"auto"``: dense within ``lr_max_gb``, Krylov above it (flagged ``lr_capped``), with
+    ``krylov_draws`` draws. An unconverged fit never runs it (``lr_skipped``, the secant
+    read-out), as for the dense one."""
+    lp, m, C = _correlated(4, seed=2)
+    x0, key = jnp.full(4, 0.5), jax.random.PRNGKey(5)
+    need = lr_memory_gb(4)
+    within = dadvi(lp, x0, key, lr_solver="auto", lr_max_gb=1.1 * need)
+    assert READOUTS[int(within.readout)] == "lr" and not bool(within.lr_capped)
+    over = dadvi(lp, x0, key, lr_solver="auto", lr_max_gb=0.9 * need, krylov_draws=7)
+    assert READOUTS[int(over.readout)] == "lr_krylov" and bool(over.lr_capped)
+    assert np.asarray(over.draws).shape == (7, 4) and not bool(over.lr_failed)
+    short = dadvi(lp, x0, key, lr_solver="krylov", max_iters=2)
+    assert bool(short.lr_skipped) and READOUTS[int(short.readout)] == "lr_lbfgs"
+    assert int(short.krylov_iters) == 0
+    for bad, match in (({"lr_solver": "cg"}, "lr_solver must be"),
+                       ({"krylov_tol": 0.0}, "krylov_tol must be"),
+                       ({"krylov_max_iters": 0}, "krylov_max_iters must be"),
+                       ({"krylov_draws": 0}, "krylov_draws must be")):
+        with pytest.raises(ValueError, match=match):
+            dadvi_options(bad)
 
 
 # --------------------------------------------------------------------------- #

@@ -39,6 +39,14 @@ the pattern per coordinate, which removes that noise (a departure from i.i.d. dr
   + v * beta_omega``, ``v = sigma * gbar``) and is drawn with Pathfinder's Algorithm 4. It costs
   nothing extra, but underestimates the variances 3-7x (writeups/dadvi_init).
 
+* ``"lr"`` by CG (``lr_solver="krylov"``, or ``"auto"`` above ``lr_max_gb``; read-out
+  ``"lr_krylov"``): the same covariance, drawn without forming the Hessian. For ``eps ~ N(0,
+  I_2n)``, ``J^T H^-1/2 eps`` has covariance ``J^T H^-1 J``; ``H^-1/2 eps`` comes from CG on
+  ``H x = eps``, which is Lanczos started at ``eps`` (``|eps| V_k T_k^-1/2 e_1``), run twice so
+  the basis is never stored (:func:`_inv_sqrt_cg`), on ``H`` scaled by the fit's own curvature
+  guess. Memory is a few ``2n`` vectors per draw; each draw costs ``2k`` Hessian-vector products.
+  Its draws have no density (``log_q`` NaN), which would need ``log det H``.
+
 A covariance that is not positive definite falls back, ``"lr"`` to ``"lr_lbfgs"`` and that to
 ``"diag"`` (``readout``, ``lr_failed``). The exact Hessian is formed only for a fit that converged
 (stopped on ``rel_tol``); an unconverged fit falls back without forming it (``lr_skipped``), and
@@ -96,7 +104,7 @@ from ..optim.trust_ncg import steihaug_cg
 from .pathfinder import _Hist, _factors, _lbfgs_push, _line_search, _normal, _recover
 
 __all__ = ["DADVIResult", "dadvi", "DADVI_DEFAULTS", "dadvi_options", "STOP_REASONS",
-           "READOUTS", "OPTIMIZERS", "lr_memory_gb"]
+           "READOUTS", "OPTIMIZERS", "LR_SOLVERS", "lr_memory_gb"]
 
 #: Defaults: ``K = 5`` draws (as Pathfinder's ELBO), Pathfinder's L-BFGS settings (history 6,
 #: Wolfe constants, line-search cap), ``M = 100`` draws from the result. ``max_iters`` None: 1000
@@ -133,14 +141,30 @@ __all__ = ["DADVIResult", "dadvi", "DADVI_DEFAULTS", "dadvi_options", "STOP_REAS
 #: ELBO on bci 10 m -1e6 .. -1.6e10, cscm_imputed -40k); 200 CG pairs give -6.8k .. -9.7k and
 #: -31k .. -33k for 1-3 s (2026-11-26, 2 seeds; the exact read-out: bci -3.2k, Pareto k 7.4).
 #: Under L-BFGS its own pairs are as good (cscm_imputed -32.6k against CG's -33.3k .. -34.5k).
+#: ``lr_solver`` (:data:`LR_SOLVERS`) "dense": "lr" forms the Hessian, over ``lr_max_gb`` falling
+#: back to "lr_lbfgs"; "krylov" / "auto" (above the budget only) draw "lr" exactly in bounded
+#: memory instead (:func:`_lr_krylov`, read-out "lr_krylov"): CG to a relative residual
+#: ``krylov_tol`` 1e-3 (tighter changed nothing measurable: bci variances along random directions
+#: equal at 1e-3 .. 1e-7), at most ``krylov_max_iters`` 1000 per draw (bci 10 m 125-300, cscm
+#: 40-135 with the scaling; 2026-12-02), and ``krylov_draws`` 8 draws (None: ``draws``), since each
+#: costs about 2k Hessian-vector products (bci: 250-560, 3-9 s) where the dense draws are free.
+#: The secant read-out's draws on bci and cscm_imputed all sit above the posterior's 95% lp
+#: quantile; the exact ones at or below its median.
 DADVI_DEFAULTS = dict(elbo_draws=5, standardize=False, covariance="lr", history=6,
                       max_iters=None, rel_tol=1e-9, c1=1e-4, c2=0.9, max_halvings=30, draws=100,
                       lr_max_gb=1.0, init_log_sd=0.0, optimizer="trust_ncg",
                       initial_trust_radius=1.0, max_trust_radius=1000.0, trust_eta=0.15,
-                      gtol=1e-4, cg_max_iters=None, secant=None, cg_pairs=200)
+                      gtol=1e-4, cg_max_iters=None, secant=None, cg_pairs=200,
+                      lr_solver="dense", krylov_tol=1e-3, krylov_max_iters=1000,
+                      krylov_draws=8)
 
 #: ``optimizer`` values: the trust-region Newton-CG (SciPy's ``trust-ncg``, the paper's) and L-BFGS.
 OPTIMIZERS = ("trust_ncg", "lbfgs")
+
+#: ``lr_solver`` values: how ``covariance="lr"`` is drawn --- the dense Hessian (``"dense"``, over
+#: ``lr_max_gb`` replaced by ``"lr_lbfgs"``), CG in bounded memory (``"krylov"``,
+#: :func:`_lr_krylov`), or dense within ``lr_max_gb`` and CG above it (``"auto"``).
+LR_SOLVERS = ("dense", "krylov", "auto")
 
 #: ``max_iters=None``'s value per optimizer (see :data:`DADVI_DEFAULTS`).
 _MAX_ITERS = {"trust_ncg": 1000, "lbfgs": 5000}
@@ -188,6 +212,9 @@ class DADVIResult(NamedTuple):
     is the index of the fit read out and ``elbo_starts`` (R,) each fit's objective (``-inf`` for
     one that took no step); every field but ``n_grad``, ``n_hvp`` and ``n_cg_capped`` (the totals
     over all fits) is the chosen fit's. One start: ``restart`` 0, ``elbo_starts`` ``(elbo,)``.
+    ``krylov_iters`` is the ``"lr_krylov"`` read-out's CG iterations, the slowest draw's (0 if it
+    was not run): its draws advance together, so its products, ``2 draws krylov_iters``, are in
+    ``n_hvp``; its draws' ``log_q`` is NaN.
     """
     draws: Array
     log_p: Array
@@ -210,6 +237,7 @@ class DADVIResult(NamedTuple):
     n_cg_capped: Array
     restart: Array
     elbo_starts: Array
+    krylov_iters: Array
 
 
 class _Carry(NamedTuple):
@@ -425,7 +453,7 @@ def _tr_step(vg: Callable, grad: Callable, c: _Carry, *, max_iters: int, rel_tol
 
 
 #: The read-outs, as ``DADVIResult.readout`` codes (the one actually drawn from).
-READOUTS = ("diag", "lr_lbfgs", "lr")
+READOUTS = ("diag", "lr_lbfgs", "lr", "lr_krylov")
 _HVP_BATCH = 32                   # Hessian-vector products per vmapped batch (memory bound)
 
 
@@ -448,6 +476,115 @@ def _lr_exact(F: Callable, eta: Array, v: Array):
     sigma = J.T @ X
     Ls = jnp.linalg.cholesky(0.5 * (sigma + sigma.T))
     return Ls, 2.0 * jnp.sum(jnp.log(jnp.diagonal(Ls)))
+
+
+def _tridiag_inv_sqrt_e1(al: Array, be: Array, k: Array, size: int) -> Array:
+    """``T^-1/2 e_1`` for the leading ``size x size`` block of the CG tridiagonal (``k <= size``
+    rows in it, the identity beyond), ``NaN`` if ``T`` is not positive definite."""
+    al, be = al[:size], be[:size]
+    idx = jnp.arange(size)
+    inside = idx < k
+    al_safe = jnp.where(inside, al, 1.0)
+    prev = jnp.where((idx > 0) & inside, jnp.roll(be, 1) / jnp.roll(al_safe, 1), 0.0)
+    d = jnp.where(inside, 1.0 / al_safe + prev, 1.0)
+    e = jnp.where(idx[:-1] < k - 1, jnp.sqrt(jnp.abs(be[:-1])) / al_safe[:-1], 0.0)
+    lam, Q = jnp.linalg.eigh(jnp.diag(d) + jnp.diag(e, 1) + jnp.diag(e, -1))
+    y = Q @ (Q[0] / jnp.sqrt(jnp.where(lam > 0, lam, 1.0)))
+    return jnp.where(jnp.all(lam > 0), y, jnp.nan)
+
+
+def _inv_sqrt_cg(hvp: Callable, B: Array, max_iters: int, tol: float):
+    """``A^-1/2 b`` for each row ``b`` of ``B`` (M, m), ``A`` symmetric positive definite and
+    given by ``hvp`` (one vector), in bounded memory: ``(Z, k, ok)``, each per row.
+
+    CG on ``A x = b`` from ``x = 0`` is the Lanczos process started at ``b``: its coefficients
+    give the tridiagonal ``T_k`` (``1/alpha_j + beta_{j-1}/alpha_{j-1}`` on the diagonal,
+    ``sqrt(beta_j)/alpha_j`` off it) and its residuals the Lanczos vectors ``v_j = (-1)^j r_j /
+    |r_j|``, and ``A^-1/2 b ~ |b| V_k T_k^-1/2 e_1``. Pass 1 runs CG until the residual is below
+    ``tol |b|`` (or ``max_iters``), keeping only the coefficients. ``T_k^-1/2 e_1`` comes from an
+    eigendecomposition at the smallest power of two (from 32) that holds ``k``, row by row. Pass 2
+    reruns the recurrence with the stored coefficients and accumulates ``z`` from the residuals,
+    so the basis is never stored: memory is a few ``m``-vectors per row and one ``O(k^2)`` matrix
+    at a time; ``2k`` products per row (the rows advance together: the batch costs ``2 max k``
+    vectorised products). ``ok`` is false at non-positive curvature (CG's ``p.Ap <= 0``) or a
+    non-positive Ritz value; ``k`` is ``max_iters`` if it did not converge.
+
+    **Both passes are one loop.** Pass 2 must reproduce pass 1's residuals bit for bit: without
+    reorthogonalisation the iterates lose orthogonality on a wide spectrum (which delays
+    convergence but not its limit, Greenbaum 1989), and from there any rounding difference makes
+    the rebuilt basis inconsistent with ``T_k``. A vectorised product rounds by a row's position
+    in the batch, and two loops compiled apart need not round alike: as two loops, batched rows of
+    a 60-d matrix of condition 1e4 came out 6-19% wrong where single rows are within 2e-5. So one
+    ``while_loop`` runs pass 1, then (once every row has converged) forms the coefficients and
+    restarts in pass 2, through the same product op and the same recurrence expression, only the
+    step's coefficient read from the record rather than computed. Accuracy floors at about 1e-5
+    relative (``tol`` below about 1e-6 buys nothing)."""
+    dtype = B.dtype
+    M = B.shape[0]
+    sizes = sorted({min(32 * 2 ** i, max_iters) for i in range(max(1, math.ceil(math.log2(
+        max(max_iters, 32) / 32)) + 1))})
+    hvps = jax.vmap(hvp)
+    bn2 = jnp.sum(B * B, axis=1)
+    bn = jnp.sqrt(bn2)
+    rows = jnp.arange(M)
+
+    def coeffs(al, be, k):
+        def one(args):
+            al_, be_, k_ = args
+            branches = [lambda a, e, kk, n=n: jnp.zeros((max_iters,), dtype).at[:n].set(
+                _tridiag_inv_sqrt_e1(a, e, kk, n)) for n in sizes]
+            which = jnp.minimum(jnp.searchsorted(jnp.asarray(sizes), k_), len(sizes) - 1)
+            return jax.lax.switch(which, branches, al_, be_, k_)
+        return jax.lax.map(one, (al, be, k)) * bn[:, None]   # one O(k^2) matrix at a time
+
+    def body(st):
+        phase, r, p, rr, j, al, be, k, ok, y, z = st
+        Ap = hvps(p)                                             # the one product op
+        pAp = jnp.sum(p * Ap, axis=1)
+        good = jnp.isfinite(pAp) & (pAp > 0)
+        a_new = rr / jnp.where(good, pAp, 1.0)
+        jj = jnp.minimum(j, max_iters - 1)
+        live = jnp.where(phase == 0, ~(k >= 0), j < k)           # pass 1: k < 0 while running
+        a = jnp.where(phase == 0, a_new, al[rows, jj])
+        z = jnp.where((phase == 1) & live[:, None],
+                      z + (y[rows, jj] * jnp.where(j % 2 == 0, 1.0, -1.0)
+                           / jnp.sqrt(rr))[:, None] * r, z)
+        r2 = r - a[:, None] * Ap                                 # the one recurrence
+        rr2 = jnp.sum(r2 * r2, axis=1)
+        b_new = rr2 / jnp.where(rr > 0, rr, 1.0)
+        bt = jnp.where(phase == 0, b_new, be[rows, jj])
+        p2 = r2 + bt[:, None] * p
+        rec = (phase == 0) & live
+        al = jnp.where(rec[:, None] & (jnp.arange(max_iters) == jj[:, None]), a_new[:, None], al)
+        be = jnp.where(rec[:, None] & (jnp.arange(max_iters) == jj[:, None]), b_new[:, None], be)
+        ok = jnp.where(rec, ok & good, ok)
+        j2 = jnp.where(live, j + 1, j)
+        finished = rec & (~good | (jnp.sqrt(rr2) <= tol * bn) | (j2 >= max_iters))
+        k = jnp.where(finished, j2, k)
+        r, p, rr = (jnp.where(live[:, None], r2, r), jnp.where(live[:, None], p2, p),
+                    jnp.where(live, rr2, rr))
+
+        def to_pass2(_):                                         # once, when every row is done
+            yy = coeffs(al, be, k)
+            okk = ok & jnp.all(jnp.isfinite(yy), axis=1)
+            return (jnp.asarray(1), B, B, bn2, jnp.zeros_like(j), okk,
+                    jnp.where(jnp.isfinite(yy), yy, 0.0))
+
+        def stay(_):
+            return phase, r, p, rr, j2, ok, y
+        switch = (phase == 0) & jnp.all(k >= 0)
+        phase, r, p, rr, j2, ok, y = jax.lax.cond(switch, to_pass2, stay, None)
+        phase = jnp.where((phase == 1) & ~switch & jnp.all(j2 >= k), 2, phase)
+        return phase, r, p, rr, j2, al, be, k, ok, y, z
+
+    zeros = jnp.zeros((M, max_iters), dtype)
+    k0 = jnp.where(bn == 0, 0, -1)
+    st = (jnp.asarray(0), B, B, bn2, jnp.zeros_like(k0), zeros, zeros, k0, bn > 0,
+          zeros, jnp.zeros_like(B))
+    # a batch of zero rows has nothing to do
+    st = jax.lax.cond(jnp.all(k0 >= 0), lambda s: (jnp.asarray(2),) + s[1:], lambda s: s, st)
+    *_, k, ok, _, z = jax.lax.while_loop(lambda st: st[0] < 2, body, st)
+    return z, jnp.maximum(k, 0), ok
 
 
 def _cg_secant(F: Callable, eta: Array, key: Array, n_pairs: int, history: int):
@@ -484,9 +621,30 @@ def _cg_secant(F: Callable, eta: Array, key: Array, n_pairs: int, history: int):
     return (alpha, PS, PZ, pmask), j
 
 
+def _lr_krylov(F: Callable, eta: Array, v: Array, key: Array, draws: int, max_iters: int,
+               tol: float):
+    """``draws`` exact draws' offsets from the linear-response normal, ``J^T H^-1/2 eps`` (``H =
+    -hess F``, ``J = [I; diag(v)]``, ``eps ~ N(0, I_2n)``), without forming ``H``:
+    ``(offsets (draws, n), ok, k)`` (``k``: the slowest draw's CG iterations).
+
+    ``Cov(J^T z) = J^T H^-1 J`` for any ``z`` with covariance ``H^-1``, so ``z = C Hs^-1/2 eps``
+    with the scaled ``Hs = C H C`` serves as well; ``C = diag(exp(omega), 1/sqrt(2))`` is the
+    mean-field fit's own curvature guess (``-d2F/dmu2 ~ exp(-2 omega)``, ``-d2F/domega2 ~ 2``),
+    which cuts the CG iterations (:func:`_inv_sqrt_cg`). ``ok``: every draw converged within
+    ``max_iters`` with positive curvature throughout."""
+    n = v.shape[0]
+    _, lin = jax.linearize(jax.grad(F), eta)
+    c = jnp.concatenate([jnp.exp(eta[n:]), jnp.full((n,), math.sqrt(0.5), eta.dtype)])
+    eps = jax.random.normal(key, (draws, 2 * n), eta.dtype)
+    Z, k, ok = _inv_sqrt_cg(lambda w: -c * lin(c * w), eps, max_iters, tol)
+    Z = Z * c
+    ok = jnp.all(ok & (k < max_iters)) & jnp.all(jnp.isfinite(Z))
+    return Z[:, :n] + v * Z[:, n:], ok, jnp.max(k)
+
+
 def _readout(logp: Callable, c: _Carry, g: Array, key: Array, *, covariance: str, draws: int,
-             F: Callable | None = None, secant_factors=None):
-    """``draws`` from the read-out normal: ``(phi, log_p, log_q, center, readout)``.
+             F: Callable | None = None, secant_factors=None, krylov=None):
+    """``draws`` from the read-out normal: ``(phi, log_p, log_q, center, readout, k_krylov)``.
 
     ``covariance="lr"`` (needs the objective ``F``) falls back to ``"lr_lbfgs"``, and that to
     ``"diag"``, when its covariance is not positive definite; ``readout`` indexes
@@ -494,7 +652,10 @@ def _readout(logp: Callable, c: _Carry, g: Array, key: Array, *, covariance: str
     (``c.stop`` is ``"tolerance"``), under a ``lax.cond``, so an unconverged fit never pays for
     it; it then falls back to ``"lr_lbfgs"`` as for a non-positive-definite one.
     ``secant_factors`` replaces the fit's own ``(alpha, PS, PZ, pmask)`` in the ``"lr_lbfgs"``
-    read-out (``secant="cg"``: :func:`_cg_secant`)."""
+    read-out (``secant="cg"``: :func:`_cg_secant`). ``krylov`` (``{"max_iters", "tol"}``) draws
+    ``"lr"`` by :func:`_lr_krylov` instead of the dense Hessian (``"lr_krylov"``, ``log_q`` NaN:
+    its density needs the Hessian's log-determinant); ``k_krylov`` is the slowest draw's CG
+    iterations (0 otherwise)."""
     dtype, n = c.eta.dtype, g.shape[1]
     mu, omega = c.eta[:n], c.eta[n:]
     sd = jnp.exp(omega)
@@ -521,7 +682,16 @@ def _readout(logp: Callable, c: _Carry, g: Array, key: Array, *, covariance: str
         ok = jnp.isfinite(logdet) & jnp.all(jnp.isfinite(phi_lr))
         phi, log_q, readout = take(ok, 1, phi_lr,
                                    -0.5 * (logdet + jnp.sum(u * u, axis=1)) - const)
-    if covariance == "lr":
+    k_krylov = jnp.asarray(0)
+    if covariance == "lr" and krylov is not None:
+        eps_key = jax.random.fold_in(key, 2)
+        off, ok, k_krylov = jax.lax.cond(
+            c.stop == STOP_REASONS.index("tolerance"),
+            lambda e: _lr_krylov(F, e, v, eps_key, draws, krylov["max_iters"], krylov["tol"]),
+            lambda e: (jnp.zeros((draws, n), dtype), jnp.asarray(False), jnp.asarray(0)), c.eta)
+        phi, log_q, readout = take(ok, READOUTS.index("lr_krylov"), center + off,
+                                   jnp.full((draws,), jnp.nan, dtype))
+    elif covariance == "lr":
         Ls, logdet = jax.lax.cond(
             c.stop == STOP_REASONS.index("tolerance"), lambda e: _lr_exact(F, e, v),
             lambda e: (jnp.zeros((n, n), dtype), jnp.asarray(jnp.nan, dtype)), c.eta)
@@ -530,7 +700,7 @@ def _readout(logp: Callable, c: _Carry, g: Array, key: Array, *, covariance: str
         phi, log_q, readout = take(ok, 2, phi_x, -0.5 * (logdet + jnp.sum(u * u, axis=1)) - const)
     log_p = jax.vmap(logp)(phi)
     log_p = jnp.where(jnp.isfinite(log_p), log_p, -jnp.inf)
-    return phi, log_p, log_q, center, readout
+    return phi, log_p, log_q, center, readout, k_krylov
 
 
 def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize: bool,
@@ -539,12 +709,20 @@ def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize:
          init_log_sd: float = 0.0, optimizer: str = "trust_ncg", initial_trust_radius: float = 1.0,
          max_trust_radius: float = 1000.0, trust_eta: float = 0.15, gtol: float = 1e-4,
          cg_max_iters: int | None = None, secant: str | None = None,
-         cg_pairs: int = 200) -> DADVIResult:
+         cg_pairs: int = 200, lr_solver: str = "dense", krylov_tol: float = 1e-3,
+         krylov_max_iters: int = 1000, krylov_draws: int | None = 8) -> DADVIResult:
     """One fit (``x0`` (n,)) or the best of several (``x0`` (R, n)), traceable."""
     n = x0.shape[-1]
     capped = (covariance == "lr" and lr_max_gb is not None
               and lr_memory_gb(n, x0.dtype) > lr_max_gb)
-    if capped:                            # static: the Hessian is never traced
+    # static: "lr" by the dense Hessian, or by CG (bounded memory) when asked or, under "auto",
+    # where the dense one is over the budget; otherwise a capped "lr" is "lr_lbfgs"
+    krylov = None
+    if covariance == "lr" and (lr_solver == "krylov" or (lr_solver == "auto" and capped)):
+        krylov = dict(max_iters=krylov_max_iters, tol=krylov_tol)
+        if krylov_draws is not None:
+            draws = krylov_draws
+    elif capped:                          # the Hessian is never traced
         covariance = "lr_lbfgs"
     g_key, draw_key = jax.random.split(key)
     g = _pattern(g_key, elbo_draws, n, x0.dtype, standardize)
@@ -588,27 +766,32 @@ def _fit(logp: Callable, x0: Array, key: Array, *, elbo_draws: int, standardize:
         # exact inverse on its Krylov space (exact on a Gaussian at cg_pairs >= 2n)
         factors, n_pair_hvp = _cg_secant(F, c.eta, jax.random.fold_in(draw_key, 1), cg_pairs,
                                          cg_pairs)
-    phi, log_p, log_q, center, readout = _readout(logp, c, g, draw_key, covariance=covariance,
-                                                  draws=draws, F=F, secant_factors=factors)
+    phi, log_p, log_q, center, readout, k_krylov = _readout(
+        logp, c, g, draw_key, covariance=covariance, draws=draws, F=F, secant_factors=factors,
+        krylov=krylov)
+    # the Krylov read-out's two CG passes, every draw run to the slowest one's count
+    n_krylov_hvp = 2 * draws * k_krylov
     # a Hessian-vector product counts as two gradients of F (trust_ncg's CG; the exact Hessian is
     # 2n of them, formed only for a converged fit)
     converged = c.stop == STOP_REASONS.index("tolerance")
     skipped = jnp.asarray(covariance == "lr") & ~converged
-    n_hess = jnp.where(converged, 2 * (2 * n) * elbo_draws, 0) if covariance == "lr" else 0
+    n_hess = (jnp.where(converged, 2 * (2 * n) * elbo_draws, 0)
+              if covariance == "lr" and krylov is None else 0)
     failed = c.k == 0
     phi = jnp.where(failed, jnp.broadcast_to(center, phi.shape), phi)
     log_q = jnp.where(failed, jnp.inf, log_q)
     log_p = jnp.where(failed, logp(center), log_p)
     return DADVIResult(draws=phi, log_p=log_p, log_q=log_q, mean=c.eta[:n], log_sd=c.eta[n:],
                        center=center, elbo=c.f, n_iter=c.k, stop=c.stop,
-                       n_grad=(n_eval * elbo_draws + 2 * elbo_draws * (n_hvp + n_pair_hvp)
-                               + n_hess),
+                       n_grad=(n_eval * elbo_draws
+                               + 2 * elbo_draws * (n_hvp + n_pair_hvp + n_krylov_hvp) + n_hess),
                        n_value=jnp.asarray(draws + 1),
                        omega0=init_log_sd - _SHRINK * c.shrinks, readout=readout,
                        lr_failed=readout < READOUTS.index(covariance), failed=failed,
                        lr_capped=jnp.asarray(capped), lr_skipped=skipped,
-                       n_hvp=n_hvp + n_pair_hvp,
-                       n_cg_capped=n_cg_capped, restart=best, elbo_starts=f_starts)
+                       n_hvp=n_hvp + n_pair_hvp + n_krylov_hvp,
+                       n_cg_capped=n_cg_capped, restart=best, elbo_starts=f_starts,
+                       krylov_iters=k_krylov)
 
 
 def dadvi_options(kwargs: dict) -> dict:
@@ -675,6 +858,22 @@ def dadvi_options(kwargs: dict) -> dict:
             raise ValueError(f"DADVI option cg_max_iters must be an integer >= 1 or None, got "
                              f"{cap!r}")
         opts["cg_max_iters"] = int(cap)
+    if opts["lr_solver"] not in LR_SOLVERS:
+        raise ValueError(f"DADVI option lr_solver must be one of {list(LR_SOLVERS)}, got "
+                         f"{opts['lr_solver']!r}")
+    for name in ("krylov_max_iters", "krylov_draws"):
+        v = opts[name]
+        if v is None and name == "krylov_draws":
+            continue
+        if not (isinstance(v, (int, np.integer)) and not isinstance(v, bool) and v >= 1):
+            raise ValueError(f"DADVI option {name} must be an integer >= 1"
+                             f"{' or None' if name == 'krylov_draws' else ''}, got {v!r}")
+        opts[name] = int(v)
+    kt = opts["krylov_tol"]
+    if not (isinstance(kt, (int, float, np.integer, np.floating)) and not isinstance(kt, bool)
+            and math.isfinite(kt) and 0 < kt < 1):
+        raise ValueError(f"DADVI option krylov_tol must be in (0, 1), got {kt!r}")
+    opts["krylov_tol"] = float(kt)
     rt = opts["rel_tol"]
     if not (isinstance(rt, (int, float, np.integer, np.floating)) and not isinstance(rt, bool)
             and math.isfinite(rt) and rt >= 0):

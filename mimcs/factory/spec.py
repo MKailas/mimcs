@@ -224,7 +224,9 @@ class SamplerSpec:
     #: ``max_halvings`` 30, ``draws`` 100, ``lr_max_gb`` 1.0, ``init_log_sd`` 0, ``optimizer``
     #: "trust_ncg" (or "lbfgs"), ``initial_trust_radius`` 1, ``max_trust_radius`` 1000,
     #: ``trust_eta`` 0.15, ``gtol`` 1e-4, ``cg_max_iters`` None, ``secant`` None, ``cg_pairs``
-    #: 200 and ``restarts`` 1 (fits from that many starts, the best read out). ``"pathfinder"``,
+    #: 200, ``lr_solver`` "dense" (or "krylov" / "auto": "lr" drawn by CG in bounded memory)
+    #: with ``krylov_tol`` 1e-3, ``krylov_max_iters`` 1000 and ``krylov_draws`` 8, and
+    #: ``restarts`` 1 (fits from that many starts, the best read out). ``"pathfinder"``,
     #: ``"multipath"``, ``"advi"`` and ``"dadvi"`` also take ``components`` None: the model's
     #: log-density components the fit sums (e.g. the prior alone), as ``tempering_params``'
     #: ``tempered``; None, all.
