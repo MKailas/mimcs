@@ -640,12 +640,17 @@ def discrete_update_rule(spec, evidence, model) -> list[Proposal]:
         jumps = getattr(model, "jump_operators", {})
         elementwise = only_in_scan_components(model, p.name)
         cap = EXACT_MAX_VALUES_ELEMENTWISE if elementwise else EXACT_MAX_VALUES
-        if ni < EXACT_MIN_VALUES:
+        if ni <= 2:
+            kind, params = "metropolis", {"proposal": None}
+            why = (f"'{p.name}' has {ni} value(s) -> Metropolis with the uniform proposal: the only "
+                   f"candidate is the flip, which is Peskun-optimal, and it is the flip whatever a "
+                   f"learned marginal says, so there is no marginal to adapt" + vacuous)
+        elif ni < EXACT_MIN_VALUES:
             kind, params = "metropolis", {"proposal": "marginal"}
             why = (f"'{p.name}' has {ni} values (< {EXACT_MIN_VALUES}) -> Metropolis: on a support "
                    f"this narrow the learned marginal is a good enough stand-in for the "
                    f"conditional that proposing from it and accepting beats drawing exactly "
-                   f"(provably at n=2, measured 0.91x label ESS at n=3)" + vacuous)
+                   f"(measured 0.91x label ESS for exact Gibbs at n=3)" + vacuous)
         elif ni <= cap:
             kind, params = "exact", {}
             why = (f"'{p.name}' has {ni} values ({EXACT_MIN_VALUES}..{cap}"

@@ -334,7 +334,8 @@ a random walk's starting log scale `ρ`, mean step `1 + e^ρ`: one float for eve
 dict form when evidence set a parameter's `params["init_log_scale"]`.
 
 `DiscreteMarginalAdaptation`: `discrete_lambda` `0.05`, `discrete_min_samples` `10`,
-`discrete_adapt_n0` `5.0`, `discrete_adapt_kappa` `0.75`.
+`discrete_adapt_n0` `5.0`, `discrete_adapt_kappa` `0.75`. It adapts only parameters with three or
+more values: at two the proposal is the flip whatever the table.
 
 `discrete_lambda` is how much uniform is mixed into the learned marginal,
 `p = (1 - λ)·p̂ + λ/n`. It may not be `0`: a value the chain never visited during warmup would get
