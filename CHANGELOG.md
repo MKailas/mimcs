@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- **One host snapshot per iteration** (`mimcs/_host.py`). The loop and its hooks read the kernel's
+  output on the host one `np.array`/`np.asarray` at a time --- on a GPU a blocking transfer each,
+  with the device idle. `postprocess` now prefetches what the loop and its mixins will read (a
+  cooperative `_host_prefetch`; all copies started together, one wait), and readers go through
+  `host_array`, memoized by array identity; the total gradient is summed once for all its readers.
+  Copies are owned and read-only. Bit-identical (new `tests/test_loop_golden.py`, seven end-to-end
+  runs captured before these changes). GPU warmup plan, Stage 1.
+- **Pipelined sampling store.** Inside `sample()` a transition's record is committed after the
+  next kernel has been dispatched, so its host copies overlap device work; the store is complete
+  before anything reads it, even after an error. Bit-identical.
+- **`sampler.compile()`** compiles the kernel before warmup (it runs it once and discards the
+  result: nothing moves, no RNG is consumed), so a large model's compile no longer lands in the
+  first warmup iteration and reads as per-iteration cost.
+- **Termination keeps its feature history in a preallocated, doubling buffer**, which a check
+  reads as a view; it used to restack a list of rows at every check (~400 MB per check on the bci
+  LGCP). Bit-identical.
+- **PT rung hosts: inputs split and outputs stacked in one jitted call each**, instead of ~`6 + L
+  + 2P` eager slices per rung and `K + 1` dispatches per stacked leaf. Bit-identical;
+  `tests/test_pt.py` runs 240 -> 174 s on CPU.
+- **Score mass keeps the clip threshold's median, min and max per iteration**
+  (`warmup_log_clip(stat=)`, median by default; was the mean) instead of a diagonal block's whole
+  `(d,)` threshold vector (200 MB over a 5000-iteration warmup at d = 5000); the full history is
+  `score_mass_keep_clip_history=True`. The chain is unchanged.
+- **Binary labels learn no marginal.** At two values the proposal is the flip whatever the table,
+  but a learned table's Hastings term `g(cur) - g(prop)` came out ulp-sized instead of zero (up to
+  ~1e-5 in float32) and could flip a rare acceptance. `DiscreteMarginalAdaptation` no longer owns
+  two-valued parameters, and the factory gives them `proposal=None`. Not bit-identical for binary
+  labels (rare acceptances); the target is unchanged.
+
 ## v0.1.23
 
 - **DADVI is the factory's default position initializer** (`spec.position_init = "dadvi"`, was
