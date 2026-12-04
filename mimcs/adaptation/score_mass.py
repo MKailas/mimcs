@@ -135,10 +135,11 @@ def _inverse_factor(K):
     It never forms ``K K^T`` nor inverts it. That route, ``chol(inv(K K^T))``, squares the
     condition number and needs the computed inverse to be numerically PD, which it stops being
     from ``cond(K) ~ 1e5`` in float64 (7/8 random 40-d factors). An early transient of a 40-d
-    dense block under PT reaches ``cond(K) ~ 1e5--1e9`` for a few dozen updates and then relaxes
-    back to ~1e2 by itself, so the Cholesky raised ``LinAlgError`` on a run that would have
-    recovered. The QR needs no positive definiteness and loses only ``cond(K)``, not its square
-    (``K^T L`` is orthogonal to 3e-7 at ``cond(K) = 1e9``)."""
+    dense block under PT reaches ``cond(K) ~ 1e5--1e9`` for a few dozen updates, after which it
+    usually relaxes back to ~1e2, and the Cholesky raised ``LinAlgError`` in it (10/16 PT runs of a
+    48-d Gaussian). The QR needs no positive definiteness and loses only ``cond(K)``, not its square
+    (``K^T L`` is orthogonal to 3e-7 at ``cond(K) = 1e9``). It does not cure the transient: the
+    hottest rung can stay mis-adapted and diverge (6/16 of the same runs; ``TODO.md``)."""
     return _lower_factor(solve_triangular(K, np.eye(K.shape[0]), lower=True).T)
 
 

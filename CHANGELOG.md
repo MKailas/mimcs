@@ -32,11 +32,12 @@
   labels (rare acceptances); the target is unchanged.
 - **Dense score mass: `chol(M⁻¹)` by a QR of `K⁻¹`** (`K = chol(M)`; one triangular solve,
   no `K Kᵀ`, no explicit inverse) instead of `chol(inv(K Kᵀ))`, which squares the condition number
-  and stops being numerically PD from `cond(K) ~ 1e5`. A 40-d dense block under PT passes through
-  `cond(K) ~ 1e5–1e9` early in warmup and recovers by itself to ~1e2 a few dozen updates later; the
-  old route raised `LinAlgError` there. Used by both dense steps and the EMA freeze. In float32 the
-  factors are bit-identical on well-conditioned blocks (the loop goldens are unchanged); x64 and
-  ill-conditioned blocks differ in the last bits.
+  and stops being numerically PD from `cond(K) ~ 1e5`. Dense blocks under PT pass through
+  `cond(K) ~ 1e5–1e9` early in warmup, where the old route raised `LinAlgError`: on a 48-d
+  Gaussian (`pt_nuts`, 8 seeds × DADVI / uniform start) dev crashed on 10/16 runs, now 0/16, with
+  10/16 healthy (was 5/16). The other 6 diverge: the hottest rung's mass stays mis-adapted after
+  the transient, as on dev's surviving runs (open, `TODO.md`). Used by both dense steps and the EMA
+  freeze; bit-identical in float32 on the loop goldens.
 
 ## v0.1.23
 

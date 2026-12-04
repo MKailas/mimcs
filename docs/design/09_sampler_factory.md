@@ -281,8 +281,9 @@ non-commuting synthetic streams). Consequences:
   condition number (kilpisjarvi's transient reached `cond(S) ~ 1e11`): `K = chol(M)` is the `Rᵀ`
   of a QR of `Sᵀ`, and `chol(M⁻¹)` the `Rᵀ` of a QR of `K⁻¹` (one triangular solve). The score
   path's Cholesky step forms its factor the same way; `chol(inv(K Kᵀ))` stops being PD from
-  `cond(K) ~ 1e5` and raised `LinAlgError` in a dense block's early transient under PT, which
-  then relaxes on its own.
+  `cond(K) ~ 1e5` and raised `LinAlgError` in a dense block's early transient under PT (10/16
+  runs of a 48-d Gaussian). That transient is a separate, open problem: the hottest rung can stay
+  mis-adapted and diverge (6/16; `TODO.md`).
 * **A trust region of 1 nat per step** (`_geometric.MAX_LOG_STEP`, per coordinate or per
   eigen-direction) sits on top of the adaptive clip. Through a far-from-mode transient nearly
   every step is clipped, so the clip threshold climbs (to e^8.8 on kilpisjarvi). Unlike the score
