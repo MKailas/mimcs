@@ -1282,7 +1282,8 @@ configuration has somewhere to put it. For `"metropolis"`, `params["proposal"]` 
 | condition | method |
 |---|---|
 | an open bound, or declared `ordinal` with `n_i ≥ RW_MIN_VALUES` (3) | random walk, adapted |
-| `n_i < EXACT_MIN_VALUES` (4) | metropolis + marginal |
+| `n_i = 2` | metropolis + uniform: the proposal is the flip whatever the table, so nothing is learned |
+| `n_i = 3` (`< EXACT_MIN_VALUES`, 4) | metropolis + marginal |
 | `4 ≤ n_i ≤ EXACT_MAX_VALUES` (8) | exact |
 | `4 ≤ n_i ≤ EXACT_MAX_VALUES_ELEMENTWISE` (64) **and** elementwise | exact |
 | `n_i ≤ WIDE_SUPPORT` (64) | metropolis + marginal |

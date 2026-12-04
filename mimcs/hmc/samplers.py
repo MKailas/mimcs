@@ -27,6 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._host import total_score
 from .._logging import fmt, get_logger
 from ..rng import DrawComponent, zero_draw
 from ..samplers.base import BaseSampler
@@ -227,7 +228,7 @@ class BaseHMC(BaseSampler):
         """The total score at the current coordinate: the gradient of the log-density. The state
         caches each potential's gradient ``grad V_i`` (with ``log pi = -sum V_i``), so the score
         is ``-sum grad V_i`` --- already computed, hence nearly free to save."""
-        return -sum(state.potential_grads.values())
+        return -total_score(self, state)
 
     def kinetic_velocity(self, istate, ctx) -> Array:
         """Aggregate velocity ``grad_p sum_j T_j`` over the kinetic components (drift + U-turn)."""

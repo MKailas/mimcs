@@ -108,6 +108,7 @@ and would otherwise drive the step size away.
 | `score_mass_clip_frac` | `0.1` | target fraction of steps whose gradient is clipped, per coordinate |
 | `score_mass_center_grad` | `True` | fit the score *covariance* rather than the second moment |
 | `score_mass_lr_const` | `1.0` | learning-rate constant; also accepts the string `"1/d"` |
+| `score_mass_keep_clip_history` | `False` | keep each block's full clip-threshold history (a `(d,)` vector per iteration for a diagonal block: 200 MB over a 5000-iteration warmup at d = 5000). Without it a block keeps the threshold's median, min and max per iteration, which `warmup_log_clip(stat=...)` reports |
 | `mass_ema`, `mass_ema_warmup` | `False` | see [Mass averaging](#mass-averaging) |
 
 `MassMatrixAdaptation` — `spec.mass_adapt="covariance"`.
@@ -233,9 +234,9 @@ parameter turns it off.
 | `keep_features` | `False` | hold on to the feature buffer after warmup instead of freeing it |
 
 `keep_features` is about memory. The buffer is one `model.features` row per retained draw
-(`rows x n_features x 4` bytes, and the dynamic burn-in search keeps a standardized `float64` copy
-of the same size again), it grows for the whole of warmup, and it is dead weight for the whole of
-sampling — usually the longer phase. It is therefore released once warmup is **over**: either the
+(`rows x n_features x 4` bytes in float32, 8 under x64, held in a buffer that doubles when full, so
+up to twice that; the dynamic burn-in search keeps a standardized `float64` copy of the same size
+again), it grows for the whole of warmup, and it is dead weight for the whole of sampling — usually the longer phase. It is therefore released once warmup is **over**: either the
 criterion fired, or `max_warmup` ran out. Saving it is opt-in for *any* circumstance, so a warmup
 that gave up without firing releases it too.
 
@@ -333,7 +334,8 @@ a random walk's starting log scale `ρ`, mean step `1 + e^ρ`: one float for eve
 dict form when evidence set a parameter's `params["init_log_scale"]`.
 
 `DiscreteMarginalAdaptation`: `discrete_lambda` `0.05`, `discrete_min_samples` `10`,
-`discrete_adapt_n0` `5.0`, `discrete_adapt_kappa` `0.75`.
+`discrete_adapt_n0` `5.0`, `discrete_adapt_kappa` `0.75`. It adapts only parameters with three or
+more values: at two the proposal is the flip whatever the table.
 
 `discrete_lambda` is how much uniform is mixed into the learned marginal,
 `p = (1 - λ)·p̂ + λ/n`. It may not be `0`: a value the chain never visited during warmup would get

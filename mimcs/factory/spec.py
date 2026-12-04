@@ -429,7 +429,8 @@ def default_spec(model, evidence=None) -> SamplerSpec:
         discrete.append(DiscreteSpec(
             name=p.name, n_values=n, ordinal=bool(getattr(p, "ordinal", False)),
             kind="random_walk" if walk else "metropolis",
-            params={"adapt": True} if walk else {"proposal": "marginal"}))
+            # two values: the proposal is the flip whatever the table, so nothing to learn
+            params={"adapt": True} if walk else {"proposal": "marginal" if n > 2 else None}))
     return SamplerSpec(
         model=model, base="nuts", blocks=blocks, discrete=discrete, integrator="leapfrog",
         step_size=0.5, adapt_step_size=True, mass_adapt="score", centering=False,

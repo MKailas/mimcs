@@ -81,10 +81,11 @@ def _exact_pmf(lp, n):
 
 
 def _wide(ni, extra_narrow=False):
-    """A model with one wide discrete parameter, optionally alongside a narrow one."""
+    """A model with one wide discrete parameter, optionally alongside a narrow (three-valued) one.
+    Three, not two: a binary parameter learns no marginal at all (the proposal is the flip)."""
     disc = [IntegerParameter("w", (3,), lower=0, upper=ni - 1)]
     if extra_narrow:
-        disc.append(IntegerParameter("z", (2,), lower=0, upper=1))
+        disc.append(IntegerParameter("z", (2,), lower=0, upper=2))
 
     def lp(v):
         return -0.5 * jnp.sum(v["mu"] ** 2) + 0.0 * jnp.sum(v["w"])
@@ -381,7 +382,7 @@ def test_a_narrow_parameter_keeps_its_marginal_beside_a_wide_one(caplog):
     both and the *widest* parameter decided for the whole model. It now owns only the parameters
     whose method reads a table, so the two decisions are independent.
     """
-    m = _wide(200, extra_narrow=True)                  # 'w' 200 values, 'z' binary
+    m = _wide(200, extra_narrow=True)                  # 'w' 200 values, 'z' three
     with caplog.at_level("WARNING", logger="mimcs.factory.rules"):
         spec = analyze(m)
     by_name = {d.name: d for d in spec.discrete}
@@ -477,8 +478,9 @@ def test_the_static_base_refuses_a_leftover_block():
 def test_the_tempered_path_composes_the_sweep_exactly_once():
     """``parallel_tempering`` injects the sweep itself, at a position ``build`` cannot express
     (inside the replica exchange, left of the selection mixins). So ``build`` must add only the
-    *adaptation* --- adding the sweep too would both misplace it and duplicate it."""
-    m, _ = _mixture(k=2, per=4)
+    *adaptation* --- adding the sweep too would both misplace it and duplicate it. (k = 3: a binary
+    label learns no marginal, so there would be no adaptation to place.)"""
+    m, _ = _mixture(k=3, per=4)
     spec = analyze(m)
     spec.base = "pt_nuts"
     spec.tempering_params = {"n_temperatures": 3}
@@ -495,8 +497,8 @@ def test_the_tempered_path_composes_the_sweep_exactly_once():
 def test_the_tempered_path_matches_parallel_tempering_directly():
     """The factory is a way of *deciding* the blanks, not a second implementation of them."""
     from mimcs.pt import parallel_tempering
-    m, _ = _mixture(k=2, per=4)
-    kin = [DenseQuadraticKinetic(id="mu", slices=[(0, 2)])]
+    m, _ = _mixture(k=3, per=4)
+    kin = [DenseQuadraticKinetic(id="mu", slices=[(0, 3)])]
 
     spec = analyze(m)
     spec.base = "pt_nuts"

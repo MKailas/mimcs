@@ -293,14 +293,22 @@ def test_a_tempered_discrete_run_is_evidence_for_the_base_model():
 def test_a_hot_rung_learns_a_flatter_marginal_than_the_cold_one():
     """The reason the tables are per rung at all: a hot rung's target is flatter, so proposing
     from the cold chain's concentrated marginal there would fight the exploration tempering
-    exists to provide."""
-    m, _ = _discrete_only()
+    exists to provide. Three-valued labels: a binary one learns no table (its proposal is the
+    flip whatever the table says)."""
+    w = jnp.asarray([1.3, -0.7, 2.1], float)
+    J = jnp.asarray([[0.0, 1.5, -0.9], [1.5, 0.0, 0.6], [-0.9, 0.6, 0.0]])
+
+    def lp(v):
+        z = v["z"].astype(float)
+        return jnp.dot(w, z) + 0.5 * z @ J @ z
+
+    m = Model([], {"p": lp}, discrete_parameters=[IntegerParameter("z", (3,), lower=0, upper=2)])
     s = parallel_tempering(m, n_temperatures=4, seed=0,
                            extra_mixins=(DiscreteMarginalAdaptation,))
     s.initialize(); s.warmup(1500); s.sample(10)
-    tbl = np.asarray(s.state.discrete_proposal_params["z"])        # (K, 3, 2)
+    tbl = np.asarray(s.state.discrete_proposal_params["z"])        # (K, 3, 3)
     ent = -np.sum(np.where(tbl > 0, tbl * np.log(np.maximum(tbl, 1e-300)), 0.0), axis=-1)
-    per_rung = ent.mean(axis=-1) / np.log(2)
+    per_rung = ent.mean(axis=-1) / np.log(3)
     assert per_rung[-1] > per_rung[0] + 0.05, per_rung
     assert per_rung[0] < 0.98, f"the cold rung learned nothing: {per_rung}"
 

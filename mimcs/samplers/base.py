@@ -27,10 +27,12 @@ concrete sampler class is assembled from a base algorithm class and zero or more
 from __future__ import annotations
 
 import enum
+import time
 
 import jax
 import numpy as np
 
+from .._host import HostCache
 from .._logging import fmt, get_logger
 from ..rng import RNGBuffer, make_rng_draw_class, zero_draw
 
@@ -130,6 +132,9 @@ class BaseSampler:
         # Uniform per-transition diagnostics: every entry of ``state.diagnostics`` (kernel-produced)
         # plus the post-adaptation ``step_size``, one list per name, phase-tagged in parallel.
         self._diag: dict = {}
+        self._host_cache = HostCache()      # the iteration's host copies (mimcs._host)
+        self._pipeline = False              # inside sample(): commit records one step late
+        self._pending = None                # the record awaiting its commit (sample() only)
         self._diag_phase: list = []          # True where the transition was in the SAMPLING phase
         # Save the (already-computed) total score of each retained sample, so a later factory
         # call need not recompute it. On by default: the memory is usually cheaper than the
@@ -213,6 +218,14 @@ class BaseSampler:
     def _postprocess_hooks(self, state):
         return state
 
+    def _host_prefetch(self, state) -> list:
+        """Cooperative: the device arrays this iteration's ``postprocess`` will read on the host,
+        whose copies :meth:`postprocess` starts together before the hooks run (``mimcs._host``).
+        Terminal: every per-transition diagnostic. A mixin that reads more extends the list
+        (``out = super()._host_prefetch(state); out.append(...)``); listing an array that is then
+        not read costs one wasted copy, and leaving one out costs only a separate wait."""
+        return list((getattr(state, "diagnostics", None) or {}).values())
+
     def _finalize_hooks(self, state):
         """Cooperative hook run once when warmup ends and sampling begins. Adaptation mixins
         use it to freeze into the state the value they want held fixed for sampling (e.g. the
@@ -277,7 +290,27 @@ class BaseSampler:
         and saved scores are retained only during SAMPLING.
         """
         self._iteration += 1
+        cache = self._host_cache
+        cache.clear()
+        # One host snapshot of what the loop and its hooks read (mimcs._host): every copy started
+        # together, one wait, where each read used to be its own blocking transfer. Not inside
+        # sample(): no hook reads the host there, and the wait would block on the kernel just
+        # dispatched instead of leaving it to overlap the previous record's commit.
+        if not self._pipeline:
+            cache.prefetch(self._host_prefetch(state))
         state = self._postprocess_hooks(state)
+        record = self._collect_record(state)
+        if self._pipeline:
+            # Committed by the next step(), once the next kernel is on the device (see sample()).
+            self._pending = record
+        else:
+            self._commit_record(record)
+        return state
+
+    def _collect_record(self, state):
+        """What :meth:`postprocess` records for this transition, as device references: every
+        diagnostic plus the post-adaptation step size, and in SAMPLING the retained draw, labels,
+        score and derived quantities (whose computation is dispatched here, asynchronously)."""
         rec = dict(getattr(state, "diagnostics", None) or {})
         step = getattr(state, "step_size", None)
         if step is not None:
@@ -289,23 +322,46 @@ class BaseSampler:
         # the whole run, that dominates a sampler's memory: measured on a 2-d model, resident
         # growth of 29.6 KiB/iteration against 3.5 KiB/iteration when these are real copies
         # (404 -> 110 MiB over a 12 000-iteration warmup). Copying a handful of scalars costs no
-        # measurable time, and the stored values are byte-identical either way.
-        for k, v in rec.items():
-            self._diag.setdefault(k, []).append(np.array(v))
-        self._diag_phase.append(self._phase is Phase.SAMPLING)
+        # measurable time, and the stored values are byte-identical either way. The copies come
+        # from the iteration's HostCache, which makes exactly these owned copies (read-only, since
+        # e.g. the termination history shares the sample row).
+        out = {}
         if self._phase is Phase.SAMPLING:
-            self._samples.append(np.array(self._retained_sample(state)))
+            out["sample"] = self._retained_sample(state)
             if self.model.discrete_dim:
-                self._discrete_samples.append(np.array(self._retained_discrete(state)))
+                out["discrete"] = self._retained_discrete(state)
             if self._save_gradients:
                 score = self._current_score(state)
                 if score is not None:
-                    self._gradients.append(np.array(score))
+                    out["score"] = score
             if self._save_generated:
-                fl, it = self._generated_jit(*self._generated_inputs(state))
-                self._generated_float.append(np.array(fl))
-                self._generated_int.append(np.array(it))
-        return state
+                out["generated"] = self._generated_jit(*self._generated_inputs(state))
+        return rec, out, self._phase is Phase.SAMPLING
+
+    def _commit_record(self, record) -> None:
+        """Append one transition's record to the store: one prefetch, then the owned copies."""
+        rec, out, sampling = record
+        cache = self._host_cache
+        cache.prefetch([*rec.values(), *jax.tree.leaves(out)])
+        for k, v in rec.items():
+            self._diag.setdefault(k, []).append(cache.get(v))
+        self._diag_phase.append(sampling)
+        if out:
+            self._samples.append(cache.get(out["sample"]))
+            if "discrete" in out:
+                self._discrete_samples.append(cache.get(out["discrete"]))
+            if "score" in out:
+                self._gradients.append(cache.get(out["score"]))
+            if "generated" in out:
+                fl, it = out["generated"]
+                self._generated_float.append(cache.get(fl))
+                self._generated_int.append(cache.get(it))
+
+    def _flush_pending(self) -> None:
+        """Commit the record :meth:`postprocess` deferred, if any."""
+        record, self._pending = self._pending, None
+        if record is not None:
+            self._commit_record(record)
 
     def _generated_inputs(self, state):
         """``(sample, discrete, key)`` for the derived quantities of the current draw.
@@ -321,6 +377,9 @@ class BaseSampler:
         """Advance the chain by one iteration."""
         self.state = self.preprocess(self.state)
         self.state = self._kernel_jit(self.state)
+        # Inside sample(), the previous transition's record is copied to the host only now, while
+        # this kernel runs on the device (nothing the kernel reads depends on it).
+        self._flush_pending()
         self.state = self.postprocess(self.state)
         return self.state
 
@@ -340,6 +399,39 @@ class BaseSampler:
         log.debug("initialized: log_prob %s, step size %s",
                   _fmt(getattr(self.state, "log_prob", None), ".6g"),
                   _fmt(getattr(self.state, "step_size", None)))
+        return self
+
+    def compile(self):
+        """Compile the transition kernel now, instead of inside the first warmup iteration.
+
+        Runs the jitted kernel once on the current state and **discards the result**. The kernel
+        is a pure function of the state, so nothing changes: no RNG is consumed (the per-step draw
+        is already part of the state), the chain does not move, and every later draw is
+        bit-identical to a run without this call. What it buys is attribution: a large model's
+        kernel can take tens of seconds to compile, and otherwise that lands in the first warmup
+        iteration and reads as per-iteration cost (on the bci LGCP, 4-8 ms of the measured warmup
+        overhead per iteration). With a persistent compilation cache configured
+        (``jax_compilation_cache_dir``), a repeat run loads it here instead.
+
+        A kernel whose output has different shapes or dtypes from its input --- the first
+        transition of a Gibbs-only sampler reshapes ``log_prob`` --- is run once more on its own
+        output, so the signature the loop will actually call is compiled too. The other jitted
+        pieces (the RNG buffer, adaptation updates, derived quantities) still compile on first use;
+        they are small. Call it after :meth:`initialize` (which may compile its own line search)
+        and before :meth:`warmup`. Returns ``self``.
+        """
+        t = time.perf_counter()
+
+        def avals(tree):
+            leaves, treedef = jax.tree.flatten(tree)
+            return str(treedef), [(np.shape(x), np.result_type(x),
+                                   bool(getattr(x, "weak_type", False))) for x in leaves]
+
+        out = self._kernel_jit(self.state)
+        if avals(out) != avals(self.state):
+            out = self._kernel_jit(out)
+        jax.block_until_ready(out)
+        log.info("kernel compiled in %.1f s", time.perf_counter() - t)
         return self
 
     def warmup(self, n: int | None = None):
@@ -376,8 +468,17 @@ class BaseSampler:
             self.state = self._finalize_hooks(self.state)   # freeze adapted quantities
             log.debug("adaptation frozen; sampling phase begins")
         self._phase = Phase.SAMPLING
-        for _ in range(int(n)):
-            self.step()
+        # Pipelined store: in sampling no adaptation reads the host, so each transition's record
+        # is committed one step late, after the next kernel has been dispatched --- the host copies
+        # then overlap the device work instead of idling it. Bit-identical: the same values are
+        # stored in the same order, and the store is complete again before anything reads it.
+        self._pipeline = True
+        try:
+            for _ in range(int(n)):
+                self.step()
+        finally:
+            self._pipeline = False
+            self._flush_pending()
         self.state = self._sample_end_hooks(self.state)
         log.info("sampled %d iteration(s): %d draw(s) retained, acceptance rate %.3f",
                  int(n), len(self._samples), self.acceptance_rate())

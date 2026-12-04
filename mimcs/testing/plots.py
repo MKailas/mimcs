@@ -78,7 +78,8 @@ def step_size_plot(step_sizes, path: str, *, title: str | None = None):
 
 
 def clip_threshold_plot(log_clip, path: str, *, title: str | None = None):
-    """Plot the score-mass gradient-clip threshold (``_sm_log_clip``) over warmup.
+    """Plot the score-mass gradient-clip threshold over warmup (``warmup_log_clip()``: per
+    iteration, the median over a diagonal block's per-coordinate thresholds).
 
     The threshold is an online log-scale quantile of the gradient norm that calibrates the
     clipping; tracking it shows whether the clipping settles. Returns ``None`` without
@@ -89,7 +90,7 @@ def clip_threshold_plot(log_clip, path: str, *, title: str | None = None):
     fig, ax = plt.subplots(figsize=(9, 3))
     ax.plot(np.arange(1, len(s) + 1), s, lw=0.8, color="C2")
     ax.set_xlabel("warmup iteration")
-    ax.set_ylabel("log clip threshold")
+    ax.set_ylabel("log clip threshold (median)")
     ax.set_title(title or "score-mass clip threshold")
     fig.tight_layout()
     os.makedirs(os.path.dirname(path), exist_ok=True)

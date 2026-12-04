@@ -30,6 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._host import host_array
 from .._logging import get_logger
 from ..hmc.state import HamiltonianContext
 from ..samplers.base import Phase
@@ -140,34 +141,60 @@ class PerTemperatureAdaptation:
 
     # --- state <-> per-temperature slices ---
 
-    def _temperature_params(self, ham_params: dict, k: int) -> dict:
-        """Temperature ``k``'s row of every block's parameters."""
-        from .ladder import BETAS_KEY
-        return {kid: jax.tree.map(lambda x: x[k], v) for kid, v in ham_params.items()
-                if kid != BETAS_KEY}
-
-    def _temperature_discrete(self, discrete, k: int):
-        """Temperature ``k``'s labels, ``(K*m,) -> (m,)`` --- the same convention
-        :func:`~mimcs.pt.lanes.lane_discrete` reshapes the integration path with."""
-        if discrete is None or discrete.shape[0] == 0:
-            return None
-        return discrete.reshape(self.n_temperatures, -1)[k]
-
-    def _temperature_grads(self, potential_grads: dict, k: int, n: int) -> dict:
-        """Temperature ``k``'s block of every potential's gradient, ``(K*n,) -> (n,)``."""
-        return {pid: g.reshape(self.n_temperatures, n)[k] for pid, g in potential_grads.items()}
-
-    def _temperature_frame(self, state, k: int) -> dict:
-        """Temperature ``k``'s charts and inverse temperature, for :class:`AdaptState`."""
-        from .ladder import BETAS_KEY
-        betas = state.ham_params.get(BETAS_KEY)
-        return {"chart_hyperparams": state.chart_hyperparams,
-                "chart_indices": state.chart_indices,
-                "beta": None if betas is None else betas[k]}
-
     def _stack_params(self, per_temperature: list) -> dict:
-        return {kid: jax.tree.map(lambda *xs: jnp.stack(xs), *[p[kid] for p in per_temperature])
-                for kid in per_temperature[0]}
+        """The hosts' ``ham_params`` stacked back along the temperature axis: one jitted dispatch
+        for every leaf of every block, where an eager ``jnp.stack`` per leaf was ``K + 1``."""
+        fn = getattr(self, "_pt_stack_jit", None)
+        if fn is None:
+            def stack(per):
+                return {kid: jax.tree.map(lambda *xs: jnp.stack(xs), *[p[kid] for p in per])
+                        for kid in per[0]}
+            fn = self._pt_stack_jit = jax.jit(stack)
+        return fn(list(per_temperature))
+
+    def _split_rungs(self, state, n: int, *, coordinate=True, ends=False) -> list:
+        """Every rung's inputs, ``K`` dicts, sliced in **one** jitted dispatch: its coordinate
+        row, its row of every potential's gradient and of every non-beta ``ham_params`` leaf, its
+        labels and its beta, and (``ends``) its start and pre-swap end. The same slices the eager
+        helpers above take one op at a time --- ~``6 + L + 2P`` dispatches per rung --- and, being
+        pure data movement (reshape, index, the swap permutation's gather), the same values bit
+        for bit."""
+        from .ladder import BETAS_KEY
+        K = self.n_temperatures
+        params = {kid: v for kid, v in state.ham_params.items() if kid != BETAS_KEY}
+        discrete = getattr(state, "discrete", None)
+        if discrete is not None and discrete.shape[0] == 0:
+            discrete = None
+        pre = getattr(self, "_pt_pre", None) if ends else None
+        accepted = (state.diagnostics or {}).get("swap_accepted") if ends else None
+        key = (n, coordinate, pre is not None, accepted is not None)
+        cache = getattr(self, "_pt_split_jits", None)
+        if cache is None:
+            cache = self._pt_split_jits = {}
+        fn = cache.get(key)
+        if fn is None:
+            def split(coord, pre, accepted, grads, params, discrete, betas):
+                rows = []
+                coords = coord.reshape(K, n) if coord is not None else None
+                if pre is not None:
+                    starts = pre.reshape(K, n)
+                    before = coords if accepted is None else apply_swaps(coords, accepted)
+                for k in range(K):
+                    r = {"potential_grads": {pid: g.reshape(K, n)[k] for pid, g in grads.items()},
+                         "ham_params": {kid: jax.tree.map(lambda x: x[k], v)
+                                        for kid, v in params.items()},
+                         "discrete": None if discrete is None else discrete.reshape(K, -1)[k],
+                         "beta": None if betas is None else betas[k]}
+                    if coords is not None:
+                        r["coordinate"] = coords[k]
+                    if pre is not None:
+                        r["start"], r["end"] = starts[k], before[k]
+                    rows.append(r)
+                return rows
+            fn = cache[key] = jax.jit(split)
+        return fn(state.coordinate if coordinate else None, pre, accepted,
+                  dict(state.potential_grads), params, discrete,
+                  state.ham_params.get(BETAS_KEY))
 
     def _preprocess_hooks(self, state):
         state = super()._preprocess_hooks(state)
@@ -197,33 +224,39 @@ class PerTemperatureAdaptation:
         accepted = (state.diagnostics or {}).get("swap_accepted")
         if accepted is None:
             return None
-        up = np.asarray(accepted, bool)
+        up = np.asarray(host_array(self, accepted), bool)
         down = np.concatenate([[False], up[:-1]])
         return up | down
 
     def _postprocess_hooks(self, state):
         n = self.model.base.coord_dim
-        ends = (self._rung_endpoints(state, n)
-                if self._adapt_hosts and self._phase is Phase.WARMUP else None)
-        replaced = self._rung_replaced(state) if ends is not None else None
+        adapting = bool(self._adapt_hosts) and self._phase is Phase.WARMUP
+        before = state
+        moves = adapting and getattr(self, "_pt_pre", None) is not None
+        replaced = self._rung_replaced(state) if moves else None
         state = super()._postprocess_hooks(state)
-        if not self._adapt_hosts or self._phase is not Phase.WARMUP:
+        if not adapting:
             return state
 
-        coords = state.coordinate.reshape(self.n_temperatures, n)
+        # The moves are read off the kernel's output (before the hooks below this one). Nothing
+        # composed below rewrites the coordinate or the swap flags today, so the split takes them
+        # with everything else; if something ever does, they come from ``before`` as they did.
+        same = (state.coordinate is before.coordinate
+                and state.diagnostics is before.diagnostics)
+        rows = self._split_rungs(state, n, ends=same)
+        if not same:
+            ends = self._rung_endpoints(before, n)
+            for k, r in enumerate(rows):
+                r["start"], r["end"] = (None, None) if ends is None else (ends[0][k], ends[1][k])
         out = []
-        for k, host in enumerate(self._adapt_hosts):
-            sub = AdaptState(coordinate=coords[k],
-                             ham_params=self._temperature_params(state.ham_params, k),
-                             step_size=state.step_size,
-                             potential_grads=self._temperature_grads(state.potential_grads, k, n),
-                             discrete=self._temperature_discrete(
-                                 getattr(state, "discrete", None), k),
-                             diagnostics=state.diagnostics,
-                             start=None if ends is None else ends[0][k],
-                             end=None if ends is None else ends[1][k],
+        for k, (host, r) in enumerate(zip(self._adapt_hosts, rows)):
+            sub = AdaptState(coordinate=r["coordinate"], ham_params=r["ham_params"],
+                             step_size=state.step_size, potential_grads=r["potential_grads"],
+                             discrete=r["discrete"], diagnostics=state.diagnostics,
+                             start=r.get("start"), end=r.get("end"),
                              replaced=False if replaced is None else bool(replaced[k]),
-                             **self._temperature_frame(state, k))
+                             chart_hyperparams=state.chart_hyperparams,
+                             chart_indices=state.chart_indices, beta=r["beta"])
             out.append(host._postprocess_hooks(sub).ham_params)
         return state._replace(
             ham_params={**state.ham_params, **self._stack_params(out)})
@@ -235,15 +268,13 @@ class PerTemperatureAdaptation:
             return state
         n = self.model.base.coord_dim
         out = []
-        for k, host in enumerate(self._adapt_hosts):
-            sub = AdaptState(coordinate=jnp.zeros((n,)),
-                             ham_params=self._temperature_params(state.ham_params, k),
-                             step_size=state.step_size,
-                             potential_grads=self._temperature_grads(state.potential_grads, k, n),
-                             discrete=self._temperature_discrete(
-                                 getattr(state, "discrete", None), k),
-                             diagnostics=state.diagnostics,
-                             **self._temperature_frame(state, k))
+        rows = self._split_rungs(state, n, coordinate=False)
+        for k, (host, r) in enumerate(zip(self._adapt_hosts, rows)):
+            sub = AdaptState(coordinate=jnp.zeros((n,)), ham_params=r["ham_params"],
+                             step_size=state.step_size, potential_grads=r["potential_grads"],
+                             discrete=r["discrete"], diagnostics=state.diagnostics,
+                             chart_hyperparams=state.chart_hyperparams,
+                             chart_indices=state.chart_indices, beta=r["beta"])
             out.append(host._finalize_hooks(sub).ham_params)
         return state._replace(
             ham_params={**state.ham_params, **self._stack_params(out)})

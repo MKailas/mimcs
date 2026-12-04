@@ -90,10 +90,11 @@ to either mode):
   and the centring is inert; early on it removes the transient downhill offset that would
   otherwise inflate the mass and over-damp motion toward the mode.
 
-Each block's SGD state (mass parameters, mean-gradient, clip threshold, clip-threshold history)
+Each block's SGD state (mass parameters, mean-gradient, clip threshold, clip-threshold statistics)
 lives on the Python object; only the mass parameters cross into the JAX state. Adaptation runs
-during warmup only. A block's clip-threshold trajectory is recorded for inspection (see
-:meth:`warmup_log_clip`).
+during warmup only. A block's clip-threshold trajectory is recorded for inspection as its median,
+minimum and maximum over the block's coordinates per iteration (see :meth:`warmup_log_clip`); the
+full per-coordinate history is opt-in (``score_mass_keep_clip_history``).
 
 Smoothing of the mass estimate is **optional and off by default**, as for every mass adaptation
 except the learned metrics (``mass_ema`` / ``mass_ema_warmup``, :mod:`mimcs.adaptation._ema`): the
@@ -108,6 +109,7 @@ import numpy as np
 import jax.numpy as jnp
 from scipy.linalg import solve_triangular
 
+from .._host import gather_host, host_array, total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -137,7 +139,8 @@ class _ScoreBlock:
     """
 
     def __init__(self, mode, d, n0, kappa, clip_frac, center_grad, ema,
-                 mass_lr_const=1.0, target="score", spread="difference", dense_step="cholesky"):
+                 mass_lr_const=1.0, target="score", spread="difference", dense_step="cholesky",
+                 keep_clip_history=False):
         self.mode = mode
         # The score target's dense optimizer: Euclidean SGD on chol(M) ("cholesky", the default)
         # or the whitened multiplicative step the geometric target always uses.
@@ -175,7 +178,12 @@ class _ScoreBlock:
             # with a large gradient no longer scales down every other coordinate's update --- the
             # diagonal mass adapts as d independent one-coordinate problems (see module docstring).
             self.log_clip = np.zeros(d)
-        self.log_clip_history: list = []
+        # The threshold's trajectory, as (median, min, max) over the block's coordinates per update
+        # (three floats; a dense block's one threshold is all three). The full per-coordinate
+        # history is opt-in (``score_mass_keep_clip_history``): for a diagonal block it is a
+        # ``(d,)`` vector per iteration --- 200 MB over a 5000-iteration warmup of a 5000-d block.
+        self.log_clip_stats: list = []
+        self.log_clip_history: list | None = [] if keep_clip_history else None
         # EMA of the raw iterate (log M, or the log-Cholesky of K), or None when smoothing is off.
         self.ema = LogEMA(mode) if ema else None
 
@@ -191,7 +199,13 @@ class _ScoreBlock:
         exceeded = np.asarray(gnorm > thr, dtype=float)
         self.log_clip = self.log_clip + rm_gain(count, self._n0, self._kappa) * (
             exceeded - self._clip_frac)
-        self.log_clip_history.append(self.log_clip)
+        lc = self.log_clip
+        if np.ndim(lc):
+            self.log_clip_stats.append((float(np.median(lc)), float(np.min(lc)), float(np.max(lc))))
+        else:
+            self.log_clip_stats.append((float(lc),) * 3)
+        if self.log_clip_history is not None:
+            self.log_clip_history.append(lc)
         return scale
 
     def update(self, score, count, spread=None):
@@ -349,6 +363,7 @@ class ScoreMassAdaptation:
         self._sm_track = SpreadTracker(kwargs)
         self._sm_target, self._sm_spread = self._sm_track.target, self._sm_track.spread
         self._sm_dense_step = kwargs.get("score_mass_dense_step", "cholesky")
+        self._sm_keep_clip = bool(kwargs.get("score_mass_keep_clip_history", False))
         self._sm_count = 0
         self._sm_blocks: dict | None = None    # {kinetic id: _ScoreBlock}
         super()._init_hooks(**kwargs)
@@ -362,33 +377,46 @@ class ScoreMassAdaptation:
         every block carries a learned metric, adapted by :class:`MetricAdaptation` instead)."""
         return [k for k in self.kinetics if k.mass_mode in ("diagonal", "dense")]
 
-    def warmup_log_clip(self, block_id=None) -> np.ndarray:
+    def warmup_log_clip(self, block_id=None, stat: str = "median") -> np.ndarray:
         """A block's clip-threshold trajectory (the sole / first block if ``block_id`` is None).
 
-        One scalar per warmup iteration. A diagonal block's threshold is now PER COORDINATE (a
-        ``(d,)`` vector each iteration, see :class:`_ScoreBlock`); this reports the
-        cross-coordinate mean at each iteration, so a caller that just wants "is it converging"
-        (the diagnostic plot, the tests) still gets a single 1-D trajectory. The raw per-coordinate
-        history is on the block object itself (``self._sm_blocks[block_id].log_clip_history``) for
-        anyone who needs the detail.
+        One scalar per warmup iteration. A diagonal block's threshold is PER COORDINATE (a ``(d,)``
+        vector each iteration, see :class:`_ScoreBlock`); ``stat`` picks its cross-coordinate
+        ``"median"`` (default), ``"min"`` or ``"max"`` at each iteration, so a caller that just
+        wants "is it converging" (the diagnostic plot, the tests) gets a single 1-D trajectory, and
+        the spread across coordinates is there too. A dense block's single threshold is all three.
+        The raw per-coordinate history is kept only with ``score_mass_keep_clip_history=True``, on
+        the block object (``self._sm_blocks[block_id].log_clip_history``).
         """
+        col = {"median": 0, "min": 1, "max": 2}.get(stat)
+        if col is None:
+            raise ValueError(f"stat={stat!r}; expected 'median', 'min' or 'max'")
         blocks = self._sm_blocks or {}
         if block_id is None:
             block_id = next(iter(blocks), None)
-        hist = blocks[block_id].log_clip_history if block_id in blocks else []
-        return np.asarray([np.mean(h) for h in hist], dtype=float)
+        stats = blocks[block_id].log_clip_stats if block_id in blocks else []
+        return np.asarray([row[col] for row in stats], dtype=float)
 
     def _preprocess_hooks(self, state):
         state = super()._preprocess_hooks(state)
         self._sm_track.capture(state)
         return state
 
+    def _host_prefetch(self, state) -> list:
+        """What this hook will read on the host this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and self._score_kinetics():
+            out.append(total_score(self, state))
+            if self._sm_track.active:
+                out += [state.coordinate, self._sm_track.pre]
+        return out
+
     def _postprocess_hooks(self, state):
         # The spread is read off the kernel's own output, before any other mixin's hook can
         # re-express the coordinate (e.g. a chart re-centring).
         spread = None
         if self._sm_track.active and self._phase is Phase.WARMUP:
-            spread = self._sm_track.observe(state).u     # a constant mass needs only u
+            spread = self._sm_track.observe(state, host=lambda x: host_array(self, x)).u
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
             return state
@@ -399,10 +427,10 @@ class ScoreMassAdaptation:
         if self._sm_blocks is None:
             self._sm_blocks = {}
         self._sm_count += 1
-        total_grad = sum(state.potential_grads.values())
+        total_grad = host_array(self, total_score(self, state))     # one copy for every block
         new = {}
         for k in kinetics:
-            score = np.asarray(k._gather(total_grad), dtype=float)
+            score = np.asarray(gather_host(k, total_grad), dtype=float)
             if k.id not in self._sm_blocks:
                 c = self._sm_lr_const
                 c = 1.0 / score.shape[0] if isinstance(c, str) and c == "1/d" else float(c)
@@ -410,7 +438,7 @@ class ScoreMassAdaptation:
                     k.mass_mode, score.shape[0], self._sm_n0, self._sm_kappa,
                     self._sm_clip_frac, self._sm_center_grad, self._sm_ema,
                     mass_lr_const=c, target=self._sm_target, spread=self._sm_spread,
-                    dense_step=self._sm_dense_step)
+                    dense_step=self._sm_dense_step, keep_clip_history=self._sm_keep_clip)
                 log.debug("%s-mass adaptation started on block %r: %s mass over %d "
                           "coordinate(s), lr constant %.3g, centring %s, smoothing %s",
                           self._target_label(), k.id, k.mass_mode, score.shape[0], c,
