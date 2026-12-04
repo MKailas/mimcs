@@ -30,6 +30,12 @@
   ~1e-5 in float32) and could flip a rare acceptance. `DiscreteMarginalAdaptation` no longer owns
   two-valued parameters, and the factory gives them `proposal=None`. Not bit-identical for binary
   labels (rare acceptances); the target is unchanged.
+- **A Gibbs sweep keeps the state's signature.** The terminal `_after_discrete` stored the sweep's
+  per-lane `log_prob`, `(1,)`, over the scalar the base initialises, so the kernel compiled twice
+  under a Gibbs-only sampler (`StaticContinuous`) and three times under Gibbs + `RandomWalkMH`,
+  whose acceptance diagnostics then broadcast to `(1,)` too --- ragged against the first
+  iteration's scalar, so `diagnostics()` raised `ValueError`. It is now stored in the state's own
+  shape; draws and diagnostic values are bit-identical. NUTS, HMC and PT bases were unaffected.
 
 ## v0.1.23
 
