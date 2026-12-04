@@ -1,17 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.1.24
 
 - **One host snapshot per iteration** (`mimcs/_host.py`). The loop and its hooks read the kernel's
-  output on the host one `np.array`/`np.asarray` at a time --- on a GPU a blocking transfer each,
-  with the device idle. `postprocess` now prefetches what the loop and its mixins will read (a
-  cooperative `_host_prefetch`; all copies started together, one wait), and readers go through
-  `host_array`, memoized by array identity; the total gradient is summed once for all its readers.
-  Copies are owned and read-only. Bit-identical (new `tests/test_loop_golden.py`, seven end-to-end
-  runs captured before these changes). GPU warmup plan, Stage 1.
+  output on the host one blocking transfer at a time. `postprocess` now prefetches what they will
+  read (a cooperative `_host_prefetch`; one wait for all copies) and readers go through
+  `host_array`, memoized by array identity. Bit-identical (new `tests/test_loop_golden.py`).
 - **Pipelined sampling store.** Inside `sample()` a transition's record is committed after the
-  next kernel has been dispatched, so its host copies overlap device work; the store is complete
-  before anything reads it, even after an error. Bit-identical.
+  next kernel has been dispatched, so its host copies overlap the kernel where dispatch is
+  asynchronous (CPU: sampling 2.32 -> 1.96 ms/iter; not a GPU kernel whose loops the host drives).
+  The store is complete before anything reads it, even after an error. Bit-identical.
 - **`sampler.compile()`** compiles the kernel before warmup (it runs it once and discards the
   result: nothing moves, no RNG is consumed), so a large model's compile no longer lands in the
   first warmup iteration and reads as per-iteration cost.
@@ -30,20 +28,15 @@
   ~1e-5 in float32) and could flip a rare acceptance. `DiscreteMarginalAdaptation` no longer owns
   two-valued parameters, and the factory gives them `proposal=None`. Not bit-identical for binary
   labels (rare acceptances); the target is unchanged.
-- **Dense score mass: `chol(M⁻¹)` by a QR of `K⁻¹`** (`K = chol(M)`; one triangular solve,
-  no `K Kᵀ`, no explicit inverse) instead of `chol(inv(K Kᵀ))`, which squares the condition number
-  and stops being numerically PD from `cond(K) ~ 1e5`. Dense blocks under PT pass through
-  `cond(K) ~ 1e5–1e9` early in warmup, where the old route raised `LinAlgError`: on a 48-d
-  Gaussian (`pt_nuts`, 8 seeds × DADVI / uniform start) dev crashed on 10/16 runs, now 0/16, with
-  10/16 healthy (was 5/16). The other 6 diverge: the hottest rung's mass stays mis-adapted after
-  the transient, as on dev's surviving runs (open, `TODO.md`). Used by both dense steps and the EMA
-  freeze; bit-identical in float32 on the loop goldens.
-- **A Gibbs sweep keeps the state's signature.** The terminal `_after_discrete` stored the sweep's
-  per-lane `log_prob`, `(1,)`, over the scalar the base initialises, so the kernel compiled twice
-  under a Gibbs-only sampler (`StaticContinuous`) and three times under Gibbs + `RandomWalkMH`,
-  whose acceptance diagnostics then broadcast to `(1,)` too --- ragged against the first
-  iteration's scalar, so `diagnostics()` raised `ValueError`. It is now stored in the state's own
-  shape; draws and diagnostic values are bit-identical. NUTS, HMC and PT bases were unaffected.
+- **Dense score mass: `chol(M⁻¹)` by a QR of `K⁻¹`** (one triangular solve) instead of
+  `chol(inv(K Kᵀ))`, which squares the condition number and is not numerically PD from
+  `cond(K) ~ 1e5`, reached in a dense block's early transient under PT. On a 48-d Gaussian
+  (`pt_nuts`, 16 runs) crashes `LinAlgError` 10 → 0, healthy runs 5 → 10; the other 6 diverge, the
+  hottest rung's mass left mis-adapted (open, `TODO.md`). Bit-identical in float32 on the goldens.
+- **A Gibbs sweep keeps the state's signature.** The sweep's per-lane `log_prob`, `(1,)`, was
+  stored over the base's scalar, so the kernel compiled twice under `StaticContinuous` and three
+  times under `RandomWalkMH`, whose diagnostics went ragged (`diagnostics()` raised). It is now
+  stored in the state's shape; bit-identical.
 
 ## v0.1.23
 
