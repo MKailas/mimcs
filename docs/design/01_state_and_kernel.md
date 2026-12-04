@@ -111,7 +111,7 @@ kernel_jit = jax.jit(kernel)
 
 The kernel is compiled once and reused across all iterations. Because state is a NamedTuple with fixed structure, re-compilation only occurs if field shapes or dtypes change—which they must not.
 
-It compiles lazily, at its first call --- inside the first warmup iteration, where a large model's tens of seconds of compile read as per-iteration cost. `sampler.compile()` (after `initialize()`, before `warmup()`) runs the kernel once on the current state and discards the result: the kernel is pure, so nothing moves and no RNG is consumed, and every later draw is bit-identical. A kernel whose first transition changes the state's signature (a Gibbs-only sampler's `log_prob`, `()` -> `(1,)`) is run once more on its output. The other jitted pieces still compile on first use.
+It compiles lazily, at its first call --- inside the first warmup iteration, where a large model's tens of seconds of compile read as per-iteration cost. `sampler.compile()` (after `initialize()`, before `warmup()`) runs the kernel once on the current state and discards the result: the kernel is pure, so nothing moves and no RNG is consumed, and every later draw is bit-identical. A kernel whose first transition changes the state's signature is run once more on its output; no library kernel does (a Gibbs sweep stores its per-lane `log_prob` in the state's own shape, which used to compile a Gibbs-only kernel twice). The other jitted pieces still compile on first use.
 
 ## The `preprocess` Method
 

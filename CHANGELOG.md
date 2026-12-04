@@ -30,6 +30,20 @@
   ~1e-5 in float32) and could flip a rare acceptance. `DiscreteMarginalAdaptation` no longer owns
   two-valued parameters, and the factory gives them `proposal=None`. Not bit-identical for binary
   labels (rare acceptances); the target is unchanged.
+- **Dense score mass: `chol(M⁻¹)` by a QR of `K⁻¹`** (`K = chol(M)`; one triangular solve,
+  no `K Kᵀ`, no explicit inverse) instead of `chol(inv(K Kᵀ))`, which squares the condition number
+  and stops being numerically PD from `cond(K) ~ 1e5`. Dense blocks under PT pass through
+  `cond(K) ~ 1e5–1e9` early in warmup, where the old route raised `LinAlgError`: on a 48-d
+  Gaussian (`pt_nuts`, 8 seeds × DADVI / uniform start) dev crashed on 10/16 runs, now 0/16, with
+  10/16 healthy (was 5/16). The other 6 diverge: the hottest rung's mass stays mis-adapted after
+  the transient, as on dev's surviving runs (open, `TODO.md`). Used by both dense steps and the EMA
+  freeze; bit-identical in float32 on the loop goldens.
+- **A Gibbs sweep keeps the state's signature.** The terminal `_after_discrete` stored the sweep's
+  per-lane `log_prob`, `(1,)`, over the scalar the base initialises, so the kernel compiled twice
+  under a Gibbs-only sampler (`StaticContinuous`) and three times under Gibbs + `RandomWalkMH`,
+  whose acceptance diagnostics then broadcast to `(1,)` too --- ragged against the first
+  iteration's scalar, so `diagnostics()` raised `ValueError`. It is now stored in the state's own
+  shape; draws and diagnostic values are bit-identical. NUTS, HMC and PT bases were unaffected.
 
 ## v0.1.23
 
