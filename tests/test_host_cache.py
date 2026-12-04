@@ -154,18 +154,26 @@ def test_compile_warms_the_kernel_and_changes_nothing():
 
 
 def test_compile_covers_a_kernel_whose_first_transition_changes_the_state_signature():
-    """A Gibbs-only sampler's first transition reshapes ``log_prob`` (``()`` -> ``(1,)``), so the
-    loop calls the kernel with two signatures; `compile()` compiles both."""
+    """A kernel whose first transition changes the state's signature makes the loop call it with
+    two; `compile()` compiles both. No library kernel does this any more (a Gibbs-only sampler's
+    ``log_prob`` went ``()`` -> ``(1,)`` until the sweep's value was stored in the state's shape),
+    so the case is rebuilt here with that old store."""
     from mimcs.model import IntegerParameter, Model
     from mimcs.samplers import StaticContinuous, SystematicScanMetropolisWithinGibbs, \
         make_sampler_class
+
+    class Reshaping(StaticContinuous):
+        def _after_discrete(self, state, log_prob):
+            return state._replace(log_prob=log_prob)         # (1,) over the scalar
+
     w = jnp.asarray([1.3, -0.7, 2.1])
     m = Model([], {"p": lambda v: jnp.dot(w, v["z"].astype(float))},
               discrete_parameters=[IntegerParameter("z", (3,), lower=0, upper=1)])
-    s = make_sampler_class(SystematicScanMetropolisWithinGibbs, StaticContinuous)(
+    s = make_sampler_class(SystematicScanMetropolisWithinGibbs, Reshaping)(
         m, m.default_sample(), seed=0)
     s.compile()
     n = s._kernel_jit._cache_size()
+    assert n == 2                                            # both signatures, ahead of the loop
     s.warmup(10)
     s.sample(10)
     assert s._kernel_jit._cache_size() == n

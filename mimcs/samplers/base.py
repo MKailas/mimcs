@@ -30,6 +30,7 @@ import enum
 import time
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from .._host import HostCache
@@ -413,9 +414,9 @@ class BaseSampler:
         overhead per iteration). With a persistent compilation cache configured
         (``jax_compilation_cache_dir``), a repeat run loads it here instead.
 
-        A kernel whose output has different shapes or dtypes from its input --- the first
-        transition of a Gibbs-only sampler reshapes ``log_prob`` --- is run once more on its own
-        output, so the signature the loop will actually call is compiled too. The other jitted
+        A kernel whose output has different shapes or dtypes from its input (none in the library
+        does: every kernel keeps the state's signature, ``tests/test_discrete.py``) is run once
+        more on its own output, so the signature the loop will actually call is compiled too. The other jitted
         pieces (the RNG buffer, adaptation updates, derived quantities) still compile on first use;
         they are small. Call it after :meth:`initialize` (which may compile its own line search)
         and before :meth:`warmup`. Returns ``self``.
@@ -534,8 +535,14 @@ class BaseSampler:
 
         Only ever called by :class:`~mimcs.samplers.DiscreteMetropolisWithinGibbs`; a model with
         no discrete parameters never reaches it.
+
+        The sweep's value is per lane, ``(L,)``; it is stored in the state's own ``log_prob``
+        shape, a scalar for an untempered chain. Stored as ``(1,)``, it changed the kernel's
+        signature after the first transition, so the kernel compiled twice under a Gibbs-only
+        sampler and three times under Gibbs + :class:`~mimcs.samplers.RandomWalkMH` (whose
+        acceptance diagnostics then broadcast to ``(1,)`` as well).
         """
-        return state._replace(log_prob=log_prob)
+        return state._replace(log_prob=jnp.reshape(log_prob, jnp.shape(state.log_prob)))
 
     def _retained_discrete(self, state):
         """The part of the discrete draw worth storing --- the whole block, ordinarily.
