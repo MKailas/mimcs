@@ -272,6 +272,39 @@ def test_an_x64_feature_history_is_not_rounded_to_float32(monkeypatch):
     assert not np.isfinite(np.float32(f[0, 1])), "control: float32 would have overflowed here"
 
 
+def test_the_preallocated_history_reads_back_what_the_restacked_list_did():
+    """The history is a doubling buffer whose filled rows a check reads as a view, where it used to
+    restack a Python list (~400 MB a check on the bci LGCP). Across several reallocations the view
+    must equal the restack exactly --- values, dtype, contiguity --- a view taken earlier must not
+    change when later rows arrive, and a later float64 batch must promote the store as
+    ``np.asarray`` of the mixed list did."""
+    from mimcs.adaptation.termination import _RowStore
+    rng = np.random.default_rng(0)
+    batches = [rng.standard_normal((m, 7)).astype(np.float32) for m in (100, 1, 300, 50, 700)]
+    store, rows = _RowStore(), []
+    for b in batches:
+        before = store.view().copy()
+        early = store.view()
+        store.extend(b)
+        rows.extend(b)
+        ref = np.asarray(rows)
+        got = store.view()
+        assert got.dtype == ref.dtype == np.float32 and got.flags.c_contiguous
+        assert np.array_equal(got, ref)
+        assert np.array_equal(early, before), "an earlier view changed under a later append"
+    assert len(store) == 1151 and store._buf.shape[0] >= 1151
+    store.extend(np.full((2, 7), 1e40))                       # float64: promotes, as asarray did
+    rows.extend(np.full((2, 7), 1e40))
+    assert store.view().dtype == np.asarray(rows).dtype == np.float64
+    assert np.array_equal(store.view(), np.asarray(rows))
+    with pytest.raises(ValueError, match="width"):
+        store.extend(np.zeros((1, 3)))
+    obj = _classifier()
+    assert len(obj._term_features) == 0                       # empty, like the old []
+    obj._term_features = list(batches[0])                     # the setter takes a list of rows
+    assert np.array_equal(obj._term_features, batches[0])
+
+
 # --- a check that cannot be scored ------------------------------------------- #
 
 def _stationary(n=400, dim=3, seed=0):
@@ -728,7 +761,7 @@ def test_feature_history_is_freed_when_the_criterion_fires():
     sampler = nuts(terminate="classifier", max_warmup=4000)(problem.model, 0)
     sampler.initialize().warmup()
     assert sampler.warmup_terminated_early()
-    assert sampler._term_features == [] and sampler._term_pending == []
+    assert len(sampler._term_features) == 0 and sampler._term_pending == []
     # what the criterion reported must survive the freeing --- it is the record of the decision
     assert len(sampler.warmup_mixing_stats()) >= 1
     assert len(sampler.warmup_burn_in_estimates()) >= 1
@@ -753,7 +786,7 @@ def test_feature_history_is_freed_when_the_budget_runs_out():
                    accuracy_threshold=0.0)(problem.model, 0)   # a threshold that never passes
     sampler.initialize().warmup()
     assert not sampler.warmup_terminated_early()               # gave up rather than fired
-    assert sampler._term_features == []
+    assert len(sampler._term_features) == 0
 
 
 def test_a_resumed_warmup_keeps_the_history_it_has_accumulated():
@@ -775,7 +808,7 @@ def test_dynamic_burn_in_also_releases_its_standardized_copy():
     sampler = nuts(terminate="classifier", max_warmup=1500,
                    burn_in="changepoint")(problem.model, 0)
     sampler.initialize().warmup()
-    assert sampler._term_features == [] and sampler._burn_matrix is None
+    assert len(sampler._term_features) == 0 and sampler._burn_matrix is None
     assert sampler._burn_cache == (-1, 0)                      # keyed on a length that is now 0
     assert sampler._burn_last is not None                      # the record of the choice stays
 

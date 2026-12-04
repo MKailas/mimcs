@@ -233,9 +233,9 @@ parameter turns it off.
 | `keep_features` | `False` | hold on to the feature buffer after warmup instead of freeing it |
 
 `keep_features` is about memory. The buffer is one `model.features` row per retained draw
-(`rows x n_features x 4` bytes, and the dynamic burn-in search keeps a standardized `float64` copy
-of the same size again), it grows for the whole of warmup, and it is dead weight for the whole of
-sampling — usually the longer phase. It is therefore released once warmup is **over**: either the
+(`rows x n_features x 4` bytes in float32, 8 under x64, held in a buffer that doubles when full, so
+up to twice that; the dynamic burn-in search keeps a standardized `float64` copy of the same size
+again), it grows for the whole of warmup, and it is dead weight for the whole of sampling — usually the longer phase. It is therefore released once warmup is **over**: either the
 criterion fired, or `max_warmup` ran out. Saving it is opt-in for *any* circumstance, so a warmup
 that gave up without firing releases it too.
 

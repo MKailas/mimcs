@@ -405,7 +405,11 @@ objective.
 
 ## The feature buffer is released when warmup ends
 
-The buffer is one `model.features` row per retained draw. It grows for the whole of warmup and is
+The buffer is one `model.features` row per retained draw, held in a preallocated array that doubles
+when full (`termination._RowStore`); a check reads its filled rows as a view. It used to be a
+Python list restacked into a fresh array at every check --- ~400 MB per check at 5000 rows of the bci
+LGCP's 10 054 features in x64, rebuilt 46 times a warmup (GPU warmup plan, Stage 1). The view holds
+the same values at the same dtype, so every check is bit-for-bit what it was. It grows for the whole of warmup and is
 then dead weight for the whole of sampling, which is usually the longer phase — `rows ×
 n_features × 4` bytes, plus the dynamic burn-in search's standardized `float64` copy of the same
 shape again. `_WarmupTermination._term_free_features` drops both; `ClassifierTermination` extends
