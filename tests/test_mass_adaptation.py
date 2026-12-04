@@ -156,7 +156,7 @@ def test_score_mass_samples_gaussian(artifacts_dir):
 
 def test_score_mass_clip_threshold_recorded():
     """The clip threshold is recorded once per warmup step (``warmup_log_clip()`` reports the
-    cross-coordinate mean of each iteration's per-coordinate thresholds; its update uses the
+    cross-coordinate median of each iteration's per-coordinate thresholds; its update uses the
     plain gain ``eta_n``). A diagonal block's threshold is now PER COORDINATE, initialised at
     ``log 1 = 0`` (each coordinate's own gradient is a single scalar, so its clip "dimension" is
     1 -- see ``mimcs/adaptation/score_mass.py``), not the old whole-block ``log d``."""
@@ -168,6 +168,40 @@ def test_score_mass_clip_threshold_recorded():
     assert abs(traj[0]) < 0.3                                # threshold initialised at log 1 = 0
     s.sample(200)
     assert s.warmup_log_clip().shape == (500,)              # sampling does not extend it
+
+
+def test_the_clip_trajectory_keeps_median_min_and_max_and_the_full_history_is_opt_in():
+    """Per update a block keeps three floats --- the median, minimum and maximum of its
+    per-coordinate thresholds --- instead of the whole ``(d,)`` vector, which on the bci LGCP's
+    5000-d field was 200 MB over warmup for a reading nobody took. The vector history is
+    ``score_mass_keep_clip_history=True``; both views must agree with each other."""
+    prob = correlated_gaussian(mean=[1.0, -2.0], cov=[[2.0, 1.4], [1.4, 1.5]])
+    s = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score")(prob.model, seed=0)
+    s.warmup(300)
+    (blk,) = s._sm_blocks.values()
+    assert blk.log_clip_history is None                       # off by default
+    med, lo, hi = (s.warmup_log_clip(stat=k) for k in ("median", "min", "max"))
+    assert med.shape == lo.shape == hi.shape == (300,)
+    assert np.all(lo <= med) and np.all(med <= hi) and np.any(lo < hi)
+    assert np.array_equal(s.warmup_log_clip(), med)           # median is the default
+    with pytest.raises(ValueError, match="stat"):
+        s.warmup_log_clip(stat="mean")
+
+    kept = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score",
+               score_mass_keep_clip_history=True)(prob.model, seed=0)
+    kept.warmup(300)
+    (kb,) = kept._sm_blocks.values()
+    full = np.asarray(kb.log_clip_history)
+    assert full.shape == (300, 2)
+    assert np.array_equal(np.median(full, axis=1), kept.warmup_log_clip())
+    assert np.array_equal(full.max(axis=1), kept.warmup_log_clip(stat="max"))
+    assert np.array_equal(kept.warmup_log_clip(), med), "keeping the history changed the chain"
+
+    dense = hmc(n_leapfrog=20, step_size=0.5, metric="dense", mass_adapt="score")(prob.model,
+                                                                                   seed=0)
+    dense.warmup(50)
+    d_med, d_lo, d_hi = (dense.warmup_log_clip(stat=k) for k in ("median", "min", "max"))
+    assert np.array_equal(d_med, d_lo) and np.array_equal(d_med, d_hi)   # one threshold
 
 
 def test_dense_score_mass_recovers_score_covariance():

@@ -108,6 +108,7 @@ and would otherwise drive the step size away.
 | `score_mass_clip_frac` | `0.1` | target fraction of steps whose gradient is clipped, per coordinate |
 | `score_mass_center_grad` | `True` | fit the score *covariance* rather than the second moment |
 | `score_mass_lr_const` | `1.0` | learning-rate constant; also accepts the string `"1/d"` |
+| `score_mass_keep_clip_history` | `False` | keep each block's full clip-threshold history (a `(d,)` vector per iteration for a diagonal block: 200 MB over a 5000-iteration warmup at d = 5000). Without it a block keeps the threshold's median, min and max per iteration, which `warmup_log_clip(stat=...)` reports |
 | `mass_ema`, `mass_ema_warmup` | `False` | see [Mass averaging](#mass-averaging) |
 
 `MassMatrixAdaptation` — `spec.mass_adapt="covariance"`.
