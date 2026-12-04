@@ -82,3 +82,52 @@ def test_the_host_gather_matches_the_kinetics_own():
     assert gather_host(type("W", (), {"slices": None})(), x) is x
     k.slices = [(3, 6)]
     assert np.shares_memory(gather_host(k, x), x)          # one slice: a view, no copy
+
+
+# --- the pipelined sampling store ------------------------------------------------------------- #
+
+def _gauss_sampler(seed=0):
+    from mimcs.model import EuclideanParameter, Model
+    from mimcs.testing import nuts
+    m = Model([EuclideanParameter("x", (3,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
+    return nuts()(m, seed)
+
+
+def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
+    """Inside `sample()` a transition's record is committed only after the next kernel has been
+    dispatched, so the host copies overlap device work; the store must be complete (and in order)
+    when `sample()` returns, and nothing may be left pending."""
+    s = _gauss_sampler()
+    s.warmup(50)
+    seen = []
+    commit = s._commit_record
+
+    def spy(record):
+        seen.append((len(s._samples), s._pipeline))
+        commit(record)
+    s._commit_record = spy
+    s.sample(20)
+    assert len(s._samples) == 20 and s._pending is None and not s._pipeline
+    assert [n for n, _ in seen] == list(range(20))
+    assert all(p for _, p in seen[:-1]) and not seen[-1][1]   # the last one in the finally
+    assert len(s._diag_phase) == 70 and all(len(v) == 70 for v in s._diag.values())
+
+
+def test_an_error_inside_sample_still_leaves_a_consistent_store():
+    s = _gauss_sampler()
+    s.warmup(20)
+    kernel, calls = s._kernel_jit, []
+
+    def failing(state):
+        calls.append(1)
+        if len(calls) == 6:
+            raise RuntimeError("boom")
+        return kernel(state)
+    s._kernel_jit = failing
+    with pytest.raises(RuntimeError, match="boom"):
+        s.sample(10)
+    assert len(s._samples) == 5 and s._pending is None and not s._pipeline
+    assert len(s._diag_phase) == 25 and all(len(v) == 25 for v in s._diag.values())
+    s._kernel_jit = kernel
+    s.sample(5)                                               # and it carries on normally
+    assert len(s._samples) == 10
