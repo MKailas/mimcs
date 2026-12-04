@@ -30,6 +30,13 @@
   ~1e-5 in float32) and could flip a rare acceptance. `DiscreteMarginalAdaptation` no longer owns
   two-valued parameters, and the factory gives them `proposal=None`. Not bit-identical for binary
   labels (rare acceptances); the target is unchanged.
+- **Dense score mass: `chol(M⁻¹)` by a QR of `K⁻¹`** (`K = chol(M)`; one triangular solve,
+  no `K Kᵀ`, no explicit inverse) instead of `chol(inv(K Kᵀ))`, which squares the condition number
+  and stops being numerically PD from `cond(K) ~ 1e5`. A 40-d dense block under PT passes through
+  `cond(K) ~ 1e5–1e9` early in warmup and recovers by itself to ~1e2 a few dozen updates later; the
+  old route raised `LinAlgError` there. Used by both dense steps and the EMA freeze. In float32 the
+  factors are bit-identical on well-conditioned blocks (the loop goldens are unchanged); x64 and
+  ill-conditioned blocks differ in the last bits.
 
 ## v0.1.23
 

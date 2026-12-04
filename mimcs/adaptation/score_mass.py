@@ -16,8 +16,9 @@ We SGD on the lower Cholesky ``K`` of the **mass itself** (``M = K K^T``) --- th
 gradient ``-a w^T`` on the off-diagonal and ``1 - K_ii a_i w_i`` on ``log K_ii``, and optimum
 ``K K^T = Cov(g)``. Its diagonal is carried in **log** form (log-Cholesky) to stay positive; each
 step costs two triangular solves. :class:`~mimcs.hmc.DenseQuadraticKinetic` stores the lower
-Cholesky ``L`` of ``M^{-1}``, formed from ``K`` per step (``chol(inv(K K^T))``, stable because
-``K`` stays well-conditioned).
+Cholesky ``L`` of ``M^{-1}``, formed from ``K`` per step as the transposed ``R`` of a QR of
+``K^{-1}`` (:func:`_inverse_factor`), which neither forms ``K K^T`` nor needs its inverse to be
+numerically PD.
 
 **The geometric target** (``mass_target="geometric"``; ``spec.mass_adapt="geometric"``). The
 score covariance targets conditionals, but a region of high curvature dominates it: on Neal's
@@ -125,6 +126,20 @@ def _lower_factor(A):
     factor's diagonal is positive."""
     R = np.linalg.qr(A.T, mode="r")
     return (np.sign(np.diag(R))[:, None] * R).T
+
+
+def _inverse_factor(K):
+    """``chol(M^{-1})`` from the lower Cholesky ``K`` of ``M = K K^T``: the lower factor of
+    ``M^{-1} = K^{-T} K^{-1}``, the transposed ``R`` of a QR of ``K^{-1}`` (one triangular solve).
+
+    It never forms ``K K^T`` nor inverts it. That route, ``chol(inv(K K^T))``, squares the
+    condition number and needs the computed inverse to be numerically PD, which it stops being
+    from ``cond(K) ~ 1e5`` in float64 (7/8 random 40-d factors). An early transient of a 40-d
+    dense block under PT reaches ``cond(K) ~ 1e5--1e9`` for a few dozen updates and then relaxes
+    back to ~1e2 by itself, so the Cholesky raised ``LinAlgError`` on a run that would have
+    recovered. The QR needs no positive definiteness and loses only ``cond(K)``, not its square
+    (``K^T L`` is orthogonal to 3e-7 at ``cond(K) = 1e9``)."""
+    return _lower_factor(solve_triangular(K, np.eye(K.shape[0]), lower=True).T)
 
 
 class _ScoreBlock:
@@ -299,7 +314,7 @@ class _ScoreBlock:
         # condition number, and kilpisjarvi's transient (scores ~1e9, an alpha/beta correlation
         # ~ -1) reached cond(S) ~ 1e11 --- squared, not PD in float64.
         self.K = _lower_factor(S)                                # chol(M), M = S S^T: the EMA's space
-        return jnp.asarray(_lower_factor(np.linalg.inv(S).T))    # chol(M^{-1}) for the kinetic
+        return jnp.asarray(_inverse_factor(self.K))              # chol(M^{-1}) for the kinetic
 
     def _step_dense(self, centred, lr, count, u=None):
         if u is not None or self._dense_step == "multiplicative":
@@ -326,8 +341,7 @@ class _ScoreBlock:
         K = np.tril(K, -1) - lr * scale * g_off
         np.fill_diagonal(K, np.exp(self.K_logdiag))
         self.K = K
-        # kinetic stores L = chol(M^{-1}); stable to form since K stays well-conditioned.
-        return jnp.asarray(np.linalg.cholesky(np.linalg.inv(K @ K.T)))
+        return jnp.asarray(_inverse_factor(K))                   # the kinetic's L = chol(M^{-1})
 
     def frozen(self):
         """The smoothed mass as the kinetic's parameter (``M^{-1}``, or ``chol(M^{-1})`` for a
@@ -337,7 +351,7 @@ class _ScoreBlock:
         if avg is None:
             return None
         if self.mode == "dense":
-            return jnp.asarray(np.linalg.cholesky(np.linalg.inv(avg @ avg.T)))    # chol of M^{-1}
+            return jnp.asarray(_inverse_factor(avg))                               # chol of M^{-1}
         return jnp.asarray(1.0 / avg)                                              # M^{-1}
 
 
