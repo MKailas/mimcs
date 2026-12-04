@@ -30,6 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._host import host_array
 from .._logging import get_logger
 from ..hmc.state import HamiltonianContext
 from ..samplers.base import Phase
@@ -197,7 +198,7 @@ class PerTemperatureAdaptation:
         accepted = (state.diagnostics or {}).get("swap_accepted")
         if accepted is None:
             return None
-        up = np.asarray(accepted, bool)
+        up = np.asarray(host_array(self, accepted), bool)
         down = np.concatenate([[False], up[:-1]])
         return up | down
 

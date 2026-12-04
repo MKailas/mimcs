@@ -37,6 +37,7 @@ import math
 import numpy as np
 import jax.numpy as jnp
 
+from .._host import total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -74,7 +75,7 @@ class RelativisticMassAdaptation:
             return state
         kinetic = self._rel_kinetic()
         nu = kinetic.particle_dim
-        score = kinetic._gather(sum(state.potential_grads.values()))
+        score = kinetic._gather(total_score(self, state))
         s = np.asarray(kinetic.particle_grad_sq(score), float)      # |g_i|^2 per particle
 
         if self._rm_log_mass is None:

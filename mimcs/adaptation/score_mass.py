@@ -109,6 +109,7 @@ import numpy as np
 import jax.numpy as jnp
 from scipy.linalg import solve_triangular
 
+from .._host import gather_host, host_array, total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -401,12 +402,21 @@ class ScoreMassAdaptation:
         self._sm_track.capture(state)
         return state
 
+    def _host_prefetch(self, state) -> list:
+        """What this hook will read on the host this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and self._score_kinetics():
+            out.append(total_score(self, state))
+            if self._sm_track.active:
+                out += [state.coordinate, self._sm_track.pre]
+        return out
+
     def _postprocess_hooks(self, state):
         # The spread is read off the kernel's own output, before any other mixin's hook can
         # re-express the coordinate (e.g. a chart re-centring).
         spread = None
         if self._sm_track.active and self._phase is Phase.WARMUP:
-            spread = self._sm_track.observe(state).u     # a constant mass needs only u
+            spread = self._sm_track.observe(state, host=lambda x: host_array(self, x)).u
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
             return state
@@ -417,10 +427,10 @@ class ScoreMassAdaptation:
         if self._sm_blocks is None:
             self._sm_blocks = {}
         self._sm_count += 1
-        total_grad = sum(state.potential_grads.values())
+        total_grad = host_array(self, total_score(self, state))     # one copy for every block
         new = {}
         for k in kinetics:
-            score = np.asarray(k._gather(total_grad), dtype=float)
+            score = np.asarray(gather_host(k, total_grad), dtype=float)
             if k.id not in self._sm_blocks:
                 c = self._sm_lr_const
                 c = 1.0 / score.shape[0] if isinstance(c, str) and c == "1/d" else float(c)

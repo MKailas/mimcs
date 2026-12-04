@@ -138,12 +138,15 @@ class SpreadTracker:
         if self.active and self.spread == "difference":
             self.pre = state.coordinate
 
-    def observe(self, state) -> Spread:
+    def observe(self, state, host=None) -> Spread:
         """``_postprocess_hooks``, before ``super()``: this step's spread. Raises if a difference
         spread has no start to read --- neither a captured pre-kernel coordinate nor a
-        ``state.start`` --- rather than silently fitting the score mass instead."""
+        ``state.start`` --- rather than silently fitting the score mass instead. ``host`` (a
+        sampler's ``mimcs._host.host_array``) fetches device arrays through the iteration's shared
+        host copies; without it they are converted directly, as a rung host does."""
+        h = host if host is not None else (lambda x: x)
         if self.spread == "marginal":
-            x = np.asarray(state.coordinate, dtype=float)
+            x = np.asarray(h(state.coordinate), dtype=float)
             return Spread(x, x, x)
         start, end = getattr(state, "start", None), getattr(state, "end", None)
         if start is None or end is None:
@@ -153,8 +156,8 @@ class SpreadTracker:
                     "captured in _preprocess_hooks; a host that never runs it must pass "
                     "state.start and state.end")
             start, end = self.pre, state.coordinate
-        start = np.asarray(start, dtype=float)
-        end = np.asarray(end, dtype=float)
+        start = np.asarray(h(start), dtype=float)
+        end = np.asarray(h(end), dtype=float)
         self._starts.append(start)
         if len(self._starts) > self.k:
             self._starts.pop(0)

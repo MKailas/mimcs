@@ -32,6 +32,7 @@ from __future__ import annotations
 import numpy as np
 
 from .._chunked import map_rows
+from .._host import host_array
 from .._logging import get_logger
 from ..diagnostics import split_rhat
 from ..samplers.base import Phase
@@ -158,6 +159,15 @@ class _WarmupTermination:
 
     # --- observation ---
 
+    def _host_prefetch(self, state) -> list:
+        """The sample and labels this hook will copy this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and (self._term_seen + 1) % self._term_thin == 0:
+            out.append(state.sample)
+            if self.model.discrete_dim:
+                out.append(state.discrete)
+        return out
+
     def _postprocess_hooks(self, state):
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
@@ -167,9 +177,10 @@ class _WarmupTermination:
         if self._term_seen % self._term_thin == 0:
             # Buffer the raw draw and convert in batches at each check: one vmapped call per
             # check rather than a JAX dispatch per iteration, and the features are what we keep.
-            self._term_pending.append(np.array(state.sample))   # a copy: see BaseSampler.postprocess
+            # An owned copy (see BaseSampler.postprocess), shared with the store (mimcs._host).
+            self._term_pending.append(host_array(self, state.sample))
             if self.model.discrete_dim:
-                self._term_pending_discrete.append(np.array(state.discrete))
+                self._term_pending_discrete.append(host_array(self, state.discrete))
 
         if (self._term_seen >= self._term_min_warmup
                 and self._term_seen % self._term_check_every == 0):

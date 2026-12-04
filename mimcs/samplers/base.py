@@ -31,6 +31,7 @@ import enum
 import jax
 import numpy as np
 
+from .._host import HostCache
 from .._logging import fmt, get_logger
 from ..rng import RNGBuffer, make_rng_draw_class, zero_draw
 
@@ -130,6 +131,7 @@ class BaseSampler:
         # Uniform per-transition diagnostics: every entry of ``state.diagnostics`` (kernel-produced)
         # plus the post-adaptation ``step_size``, one list per name, phase-tagged in parallel.
         self._diag: dict = {}
+        self._host_cache = HostCache()      # the iteration's host copies (mimcs._host)
         self._diag_phase: list = []          # True where the transition was in the SAMPLING phase
         # Save the (already-computed) total score of each retained sample, so a later factory
         # call need not recompute it. On by default: the memory is usually cheaper than the
@@ -213,6 +215,14 @@ class BaseSampler:
     def _postprocess_hooks(self, state):
         return state
 
+    def _host_prefetch(self, state) -> list:
+        """Cooperative: the device arrays this iteration's ``postprocess`` will read on the host,
+        whose copies :meth:`postprocess` starts together before the hooks run (``mimcs._host``).
+        Terminal: every per-transition diagnostic. A mixin that reads more extends the list
+        (``out = super()._host_prefetch(state); out.append(...)``); listing an array that is then
+        not read costs one wasted copy, and leaving one out costs only a separate wait."""
+        return list((getattr(state, "diagnostics", None) or {}).values())
+
     def _finalize_hooks(self, state):
         """Cooperative hook run once when warmup ends and sampling begins. Adaptation mixins
         use it to freeze into the state the value they want held fixed for sampling (e.g. the
@@ -277,6 +287,11 @@ class BaseSampler:
         and saved scores are retained only during SAMPLING.
         """
         self._iteration += 1
+        cache = self._host_cache
+        cache.clear()
+        # One host snapshot of what the loop and its hooks read (mimcs._host): every copy started
+        # together, one wait, where each read used to be its own blocking transfer.
+        cache.prefetch(self._host_prefetch(state))
         state = self._postprocess_hooks(state)
         rec = dict(getattr(state, "diagnostics", None) or {})
         step = getattr(state, "step_size", None)
@@ -289,22 +304,34 @@ class BaseSampler:
         # the whole run, that dominates a sampler's memory: measured on a 2-d model, resident
         # growth of 29.6 KiB/iteration against 3.5 KiB/iteration when these are real copies
         # (404 -> 110 MiB over a 12 000-iteration warmup). Copying a handful of scalars costs no
-        # measurable time, and the stored values are byte-identical either way.
-        for k, v in rec.items():
-            self._diag.setdefault(k, []).append(np.array(v))
-        self._diag_phase.append(self._phase is Phase.SAMPLING)
+        # measurable time, and the stored values are byte-identical either way. The copies come
+        # from the iteration's HostCache, which makes exactly these owned copies (read-only, since
+        # e.g. the termination history shares the sample row).
+        out = {}
         if self._phase is Phase.SAMPLING:
-            self._samples.append(np.array(self._retained_sample(state)))
+            out["sample"] = self._retained_sample(state)
             if self.model.discrete_dim:
-                self._discrete_samples.append(np.array(self._retained_discrete(state)))
+                out["discrete"] = self._retained_discrete(state)
             if self._save_gradients:
                 score = self._current_score(state)
                 if score is not None:
-                    self._gradients.append(np.array(score))
+                    out["score"] = score
             if self._save_generated:
-                fl, it = self._generated_jit(*self._generated_inputs(state))
-                self._generated_float.append(np.array(fl))
-                self._generated_int.append(np.array(it))
+                out["generated"] = self._generated_jit(*self._generated_inputs(state))
+        cache.prefetch([*rec.values(), *jax.tree.leaves(out)])
+        for k, v in rec.items():
+            self._diag.setdefault(k, []).append(cache.get(v))
+        self._diag_phase.append(self._phase is Phase.SAMPLING)
+        if out:
+            self._samples.append(cache.get(out["sample"]))
+            if "discrete" in out:
+                self._discrete_samples.append(cache.get(out["discrete"]))
+            if "score" in out:
+                self._gradients.append(cache.get(out["score"]))
+            if "generated" in out:
+                fl, it = out["generated"]
+                self._generated_float.append(cache.get(fl))
+                self._generated_int.append(cache.get(it))
         return state
 
     def _generated_inputs(self, state):

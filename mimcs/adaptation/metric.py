@@ -87,6 +87,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from .._host import total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -383,7 +384,7 @@ class MetricAdaptation:
 
         self._metric_count += 1
         lr = rm_gain(self._metric_count, self._metric_n0, self._metric_kappa)
-        score = sum(state.potential_grads.values())     # total potential gradient at q
+        score = total_score(self, state)               # total potential gradient at q
 
         # Centre the score by its running mean (E[score] -> 0 at stationarity) so the metric
         # fits the gradient covariance rather than its second moment.

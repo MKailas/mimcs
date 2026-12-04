@@ -66,6 +66,7 @@ import math
 import numpy as np
 import jax.numpy as jnp
 
+from .._host import gather_host, host_array, total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -262,10 +263,19 @@ class LowRankAdaptation:
         self._lr_track.capture(state)
         return state
 
+    def _host_prefetch(self, state) -> list:
+        """What this hook will read on the host this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and self._lowrank_kinetics():
+            out.append(total_score(self, state))
+            if self._lr_track.active:
+                out += [state.coordinate, self._lr_track.pre]
+        return out
+
     def _postprocess_hooks(self, state):
         spread = None               # read off the kernel's output, before other hooks run
         if self._lr_track.active and self._phase is Phase.WARMUP:
-            spread = self._lr_track.observe(state).u     # a constant mass needs only u
+            spread = self._lr_track.observe(state, host=lambda x: host_array(self, x)).u
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
             return state
@@ -274,10 +284,10 @@ class LowRankAdaptation:
             return state
         if self._lr_blocks is None:
             self._lr_blocks = {}
-        total_grad = sum(state.potential_grads.values())
+        total_grad = host_array(self, total_score(self, state))     # one copy for every block
         new = {}
         for k in kinetics:
-            score = np.asarray(k._gather(total_grad), dtype=float)
+            score = np.asarray(gather_host(k, total_grad), dtype=float)
             if k.id not in self._lr_blocks:
                 self._lr_blocks[k.id] = _LowRankBlock(
                     score.shape[0], k.rank, self._lr_n0, self._lr_kappa, self._lr_clip_frac,
