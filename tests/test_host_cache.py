@@ -131,3 +131,41 @@ def test_an_error_inside_sample_still_leaves_a_consistent_store():
     s._kernel_jit = kernel
     s.sample(5)                                               # and it carries on normally
     assert len(s._samples) == 10
+
+
+# --- compile() --------------------------------------------------------------------------------- #
+
+def test_compile_warms_the_kernel_and_changes_nothing():
+    """`compile()` runs the kernel once and throws the result away: afterwards the loop must not
+    compile the kernel again, and the chain must be bit-identical to one without the call."""
+    a, b = _gauss_sampler(seed=3), _gauss_sampler(seed=3)
+    state = a.state
+    assert a.compile() is a
+    assert a.state is state                                   # nothing moved
+    n = a._kernel_jit._cache_size()
+    assert n >= 1
+    for s in (a, b):
+        s.warmup(30)
+        s.sample(20)
+    assert a._kernel_jit._cache_size() == n                   # no compile inside the loop
+    assert np.array_equal(a.get_samples_flat(), b.get_samples_flat())
+    assert all(np.array_equal(a.diagnostics("all")[k], b.diagnostics("all")[k])
+               for k in b.diagnostics("all"))
+
+
+def test_compile_covers_a_kernel_whose_first_transition_changes_the_state_signature():
+    """A Gibbs-only sampler's first transition reshapes ``log_prob`` (``()`` -> ``(1,)``), so the
+    loop calls the kernel with two signatures; `compile()` compiles both."""
+    from mimcs.model import IntegerParameter, Model
+    from mimcs.samplers import StaticContinuous, SystematicScanMetropolisWithinGibbs, \
+        make_sampler_class
+    w = jnp.asarray([1.3, -0.7, 2.1])
+    m = Model([], {"p": lambda v: jnp.dot(w, v["z"].astype(float))},
+              discrete_parameters=[IntegerParameter("z", (3,), lower=0, upper=1)])
+    s = make_sampler_class(SystematicScanMetropolisWithinGibbs, StaticContinuous)(
+        m, m.default_sample(), seed=0)
+    s.compile()
+    n = s._kernel_jit._cache_size()
+    s.warmup(10)
+    s.sample(10)
+    assert s._kernel_jit._cache_size() == n

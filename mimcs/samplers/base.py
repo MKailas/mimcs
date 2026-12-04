@@ -27,6 +27,7 @@ concrete sampler class is assembled from a base algorithm class and zero or more
 from __future__ import annotations
 
 import enum
+import time
 
 import jax
 import numpy as np
@@ -398,6 +399,39 @@ class BaseSampler:
         log.debug("initialized: log_prob %s, step size %s",
                   _fmt(getattr(self.state, "log_prob", None), ".6g"),
                   _fmt(getattr(self.state, "step_size", None)))
+        return self
+
+    def compile(self):
+        """Compile the transition kernel now, instead of inside the first warmup iteration.
+
+        Runs the jitted kernel once on the current state and **discards the result**. The kernel
+        is a pure function of the state, so nothing changes: no RNG is consumed (the per-step draw
+        is already part of the state), the chain does not move, and every later draw is
+        bit-identical to a run without this call. What it buys is attribution: a large model's
+        kernel can take tens of seconds to compile, and otherwise that lands in the first warmup
+        iteration and reads as per-iteration cost (on the bci LGCP, 4-8 ms of the measured warmup
+        overhead per iteration). With a persistent compilation cache configured
+        (``jax_compilation_cache_dir``), a repeat run loads it here instead.
+
+        A kernel whose output has different shapes or dtypes from its input --- the first
+        transition of a Gibbs-only sampler reshapes ``log_prob`` --- is run once more on its own
+        output, so the signature the loop will actually call is compiled too. The other jitted
+        pieces (the RNG buffer, adaptation updates, derived quantities) still compile on first use;
+        they are small. Call it after :meth:`initialize` (which may compile its own line search)
+        and before :meth:`warmup`. Returns ``self``.
+        """
+        t = time.perf_counter()
+
+        def avals(tree):
+            leaves, treedef = jax.tree.flatten(tree)
+            return str(treedef), [(np.shape(x), np.result_type(x),
+                                   bool(getattr(x, "weak_type", False))) for x in leaves]
+
+        out = self._kernel_jit(self.state)
+        if avals(out) != avals(self.state):
+            out = self._kernel_jit(out)
+        jax.block_until_ready(out)
+        log.info("kernel compiled in %.1f s", time.perf_counter() - t)
         return self
 
     def warmup(self, n: int | None = None):
