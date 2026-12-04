@@ -176,7 +176,8 @@ over it, which makes each candidate cost `O(1)` instead of a whole density:
 
 | support | elementwise | chosen |
 |---|---|---|
-| 2–3 values | either | `metropolis` + `marginal` |
+| 2 values | either | `metropolis` + uniform (the flip; nothing to learn) |
+| 3 values | either | `metropolis` + `marginal` |
 | 4–8 | no | `exact` |
 | 4–64 | yes | `exact` |
 | 9–64 | no | `metropolis` + `marginal` |

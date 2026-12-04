@@ -211,8 +211,9 @@ def test_a_categorical_target_is_sampled_exactly_under_the_learned_proposal():
 # --------------------------------------------------------------------------- #
 
 def test_lambda_one_is_bit_identical_to_the_unadapted_sampler():
-    """`lambda = 1` is the uniform table, so the mixin becomes a no-op --- exactly, not nearly."""
-    m, _ = _binary_model()
+    """`lambda = 1` is the uniform table, so the mixin becomes a no-op --- exactly, not nearly.
+    (On a four-valued parameter: a binary one is not adapted at all, which would make this vacuous.)"""
+    m, _ = _categorical_model(size=3, k=4, seed=1)
     a = UNIFORM(m, m.default_sample(), seed=3)
     b = LEARNED(m, m.default_sample(), seed=3, discrete_lambda=1.0)
     for s in (a, b):
@@ -220,17 +221,24 @@ def test_lambda_one_is_bit_identical_to_the_unadapted_sampler():
     assert np.array_equal(a.get_discrete_flat(), b.get_discrete_flat())
 
 
-def test_a_binary_parameter_is_untouched_by_the_adaptation():
-    """The Hastings term is identically zero for `n_i = 2`, so a learned table changes nothing
-    even when it is far from uniform."""
+def test_a_binary_parameter_is_not_adapted():
+    """At `n_i = 2` the proposal is the flip whatever the table, and the Hastings term is zero
+    only in exact arithmetic: a learned table's `log p + log1p(-p)` leaves an ulp-sized term that
+    can flip a rare acceptance. So the mixin does not own a two-valued parameter: its table stays
+    exactly uniform and the chain is the unadapted one, bit for bit. Control: a three-valued
+    parameter in the same harness does move off uniform."""
     m, _ = _binary_model()
     a = UNIFORM(m, m.default_sample(), seed=7)
     b = LEARNED(m, m.default_sample(), seed=7)
     for s in (a, b):
         s.initialize(); s.warmup(300); s.sample(2000)
     tbl = np.asarray(b.state.discrete_proposal_params["z"])
-    assert np.abs(tbl - 0.5).max() > 0.05, "the table must actually have moved off uniform"
+    assert np.all(tbl == 0.5), "a binary table must stay exactly uniform"
     assert np.array_equal(a.get_discrete_flat(), b.get_discrete_flat())
+    m3, _ = _categorical_model(size=3, k=3, seed=1)
+    c = LEARNED(m3, m3.default_sample(), seed=7)
+    c.initialize(); c.warmup(300)
+    assert np.abs(np.asarray(c.state.discrete_proposal_params["z"]) - 1 / 3).max() > 0.05
 
 
 def test_the_mixin_is_inert_and_stream_neutral_on_a_continuous_model():

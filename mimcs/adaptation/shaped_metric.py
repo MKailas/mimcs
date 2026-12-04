@@ -54,6 +54,7 @@ from __future__ import annotations
 import numpy as np
 import jax.numpy as jnp
 
+from .._host import host_array, total_score
 from .._logging import get_logger
 from ..samplers.base import Phase
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
@@ -155,8 +156,8 @@ class ShapedMetricAdaptation:
         lr = rm_gain(self._shp_count, self._shp_n0, self._shp_kappa)
         q = state.coordinate
         labels = getattr(state, "discrete", None)
-        total = sum(state.potential_grads.values())        # total potential gradient (the score)
-        score_np = np.asarray(total, dtype=float)
+        total = total_score(self, state)                   # total potential gradient (the score)
+        score_np = np.asarray(host_array(self, total), dtype=float)
 
         # Centre the score by its running mean (E[score] -> 0 at stationarity), exactly as
         # `MetricAdaptation` does under the same flag. The *same* centred score then feeds D(x)'s KL

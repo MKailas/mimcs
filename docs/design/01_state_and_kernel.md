@@ -111,6 +111,8 @@ kernel_jit = jax.jit(kernel)
 
 The kernel is compiled once and reused across all iterations. Because state is a NamedTuple with fixed structure, re-compilation only occurs if field shapes or dtypes change—which they must not.
 
+It compiles lazily, at its first call --- inside the first warmup iteration, where a large model's tens of seconds of compile read as per-iteration cost. `sampler.compile()` (after `initialize()`, before `warmup()`) runs the kernel once on the current state and discards the result: the kernel is pure, so nothing moves and no RNG is consumed, and every later draw is bit-identical. A kernel whose first transition changes the state's signature is run once more on its output; no library kernel does (a Gibbs sweep stores its per-lane `log_prob` in the state's own shape, which used to compile a Gibbs-only kernel twice). The other jitted pieces still compile on first use.
+
 ## The `preprocess` Method
 
 `preprocess` is a Python method on the `Sampler` object. It runs **before** each kernel call.
@@ -154,6 +156,25 @@ class Sampler:
 4. **Stopping criterion.** Update any convergence diagnostics. The `sampler.should_stop()` method reads from state updated by `postprocess`.
 
 5. **Post-step adaptation hooks.** Mixins may register hooks here (e.g., Robbins--Monro step-size adaptation after each transition).
+
+### Reading the kernel's output on the host
+
+On a GPU every read of a device array from Python is a blocking device-to-host transfer, and the
+device idles while it runs. `postprocess` therefore takes **one host snapshot** per iteration
+(`mimcs/_host.py`): before the hooks run, a cooperative `_host_prefetch(state)` collects every
+device array the loop and its mixins will read (the diagnostics; the termination history's sample;
+the score-mass blocks' total score and spread endpoints), starts all their copies at once, and
+waits once. Readers go through `host_array(self, x)`, memoized by **array identity** --- a hook that
+re-expresses the state writes new arrays, which miss and are fetched on demand --- and `total_score`
+sums the potential gradients once for every reader. The copies are owned (never views pinning a
+device buffer) and read-only (shared by every reader of the iteration). A mixin that reads a new
+field should go through `host_array` and list it in `_host_prefetch`.
+
+In the sampling phase no hook reads the host, so the store is **pipelined**: `postprocess` defers
+the transition's record, and the next `step()` commits it right after dispatching the next kernel,
+so the copies overlap device work. `sample()` completes the store (in a `finally`) before anything
+reads it. Both are bit-identical to reading each array where it is used
+(`tests/test_loop_golden.py`).
 
 ### Why saving samples is in `postprocess`
 

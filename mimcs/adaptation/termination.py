@@ -32,6 +32,7 @@ from __future__ import annotations
 import numpy as np
 
 from .._chunked import map_rows
+from .._host import host_array
 from .._logging import get_logger
 from ..diagnostics import split_rhat
 from ..samplers.base import Phase
@@ -40,6 +41,53 @@ from ._burnin import MODES as BURN_IN_MODES
 from ._logistic import DEFAULT_L2, accuracy, class_weights, fit_logistic, log_score, scores
 
 log = get_logger(__name__)
+
+
+class _RowStore:
+    """The feature history: rows in a preallocated buffer that doubles when full.
+
+    A check reads :meth:`view`, the filled rows of the one buffer, where it used to restack a
+    Python list of rows into a fresh array --- ~400 MB per check at 5000 rows of a 10 054-feature
+    model in x64 (the bci LGCP), rebuilt from scratch at every check. The view holds the same values
+    at the same dtype, C-contiguous, so everything computed from it is bit-for-bit what the restack
+    gave. Rows are only ever written past the filled count, so a view taken earlier never changes,
+    even across a reallocation (it keeps the old buffer alive instead).
+
+    The dtype is the rows' own (float32 unless x64; see :meth:`_WarmupTermination._term_flush`). A
+    later batch of another dtype promotes the store, as ``np.asarray`` of the mixed list did.
+    """
+
+    __slots__ = ("_buf", "_n")
+
+    def __init__(self, rows=None):
+        self._buf, self._n = None, 0
+        if rows is not None and len(rows):
+            self.extend(rows)
+
+    def __len__(self) -> int:
+        return self._n
+
+    def extend(self, rows) -> None:
+        rows = np.asarray(rows)
+        if rows.ndim != 2:
+            raise ValueError(f"feature rows must be a 2-d (rows, features) array, not {rows.shape}")
+        m = rows.shape[0]
+        if self._buf is None:
+            self._buf = np.empty((max(m, 256), rows.shape[1]), rows.dtype)
+        elif rows.shape[1] != self._buf.shape[1]:
+            raise ValueError(f"feature rows of width {rows.shape[1]} added to a history of width "
+                             f"{self._buf.shape[1]}")
+        dtype = np.result_type(self._buf.dtype, rows.dtype)
+        if self._n + m > len(self._buf) or dtype != self._buf.dtype:
+            buf = np.empty((max(self._n + m, 2 * len(self._buf)), self._buf.shape[1]), dtype)
+            buf[:self._n] = self._buf[:self._n]
+            self._buf = buf
+        self._buf[self._n:self._n + m] = rows
+        self._n += m
+
+    def view(self) -> np.ndarray:
+        """The filled rows (no copy). An empty store gives ``np.asarray([])``, as the list did."""
+        return self._buf[:self._n] if self._buf is not None else np.asarray([])
 
 
 class _WarmupTermination:
@@ -67,6 +115,17 @@ class _WarmupTermination:
                 return cls.__name__
         return type(self).__name__
 
+    @property
+    def _term_features(self) -> np.ndarray:
+        """The retained feature rows so far, ``(n, n_features)``: a view of :class:`_RowStore`."""
+        store = getattr(self, "_term_store", None)
+        return store.view() if store is not None else np.asarray([])
+
+    @_term_features.setter
+    def _term_features(self, rows) -> None:
+        # A list of rows or an array; ``[]`` empties the history.
+        self._term_store = _RowStore(rows)
+
     def _last_stat(self) -> str:
         """The most recent criterion value, formatted --- or ``"n/a"`` if no check has run."""
         return f"{self._term_history[-1][1]:.4f}" if self._term_history else "n/a"
@@ -79,7 +138,7 @@ class _WarmupTermination:
         self._term_thin = int(kwargs.get("feature_thin", 1))
         self._term_patience = int(kwargs.get("patience", 3))
         self._term_keep_features = bool(kwargs.get("keep_features", False))
-        self._term_features: list = []     # one row of model.features per retained draw
+        self._term_store = _RowStore()     # one row of model.features per retained draw
         self._term_pending: list = []      # raw draws not yet turned into features
         self._term_pending_discrete: list = []   # their discrete blocks (empty model: unused)
         self._term_seen = 0                # warmup draws observed (before thinning)
@@ -100,6 +159,15 @@ class _WarmupTermination:
 
     # --- observation ---
 
+    def _host_prefetch(self, state) -> list:
+        """The sample and labels this hook will copy this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and (self._term_seen + 1) % self._term_thin == 0:
+            out.append(state.sample)
+            if self.model.discrete_dim:
+                out.append(state.discrete)
+        return out
+
     def _postprocess_hooks(self, state):
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
@@ -109,9 +177,10 @@ class _WarmupTermination:
         if self._term_seen % self._term_thin == 0:
             # Buffer the raw draw and convert in batches at each check: one vmapped call per
             # check rather than a JAX dispatch per iteration, and the features are what we keep.
-            self._term_pending.append(np.array(state.sample))   # a copy: see BaseSampler.postprocess
+            # An owned copy (see BaseSampler.postprocess), shared with the store (mimcs._host).
+            self._term_pending.append(host_array(self, state.sample))
             if self.model.discrete_dim:
-                self._term_pending_discrete.append(np.array(state.discrete))
+                self._term_pending_discrete.append(host_array(self, state.discrete))
 
         if (self._term_seen >= self._term_min_warmup
                 and self._term_seen % self._term_check_every == 0):
@@ -140,7 +209,7 @@ class _WarmupTermination:
         # x64. Not a hardcoded float32 --- a run switches to x64 precisely when its values leave
         # float32's range, and a square feature leaves it first (|x| > 1.8e19 already overflows
         # x^2). Rounding such a row down turned it into inf, and the check into NaN.
-        self._term_features.extend(np.asarray(rows))
+        self._term_store.extend(rows)
         self._term_pending.clear()
 
     def _term_free_features(self) -> None:
@@ -209,7 +278,7 @@ class _WarmupTermination:
         one block of rows at a time, inside :func:`mimcs.adaptation._logistic._fill_standardized`,
         and is bit-for-bit what it was.
         """
-        f = np.asarray(self._term_features)
+        f = self._term_features                 # a view of the store: no restack
         self._term_last_burn = burn = self._term_burn_count(f)
         rest = f[burn:]
         h = len(rest) // 2

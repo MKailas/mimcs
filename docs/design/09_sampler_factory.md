@@ -278,7 +278,12 @@ non-commuting synthetic streams). Consequences:
   spread term's gradient grows with the target's scale: it ran the factor non-PD on a Gaussian with
   scales 0.1–10. `score_mass_dense_step="multiplicative"` gives the score target the same step.
   The kinetic's `chol(M⁻¹)` is taken from `S` by QR, never by forming `S Sᵀ`, which squares the
-  condition number (kilpisjarvi's transient reached `cond(S) ~ 1e11`).
+  condition number (kilpisjarvi's transient reached `cond(S) ~ 1e11`): `K = chol(M)` is the `Rᵀ`
+  of a QR of `Sᵀ`, and `chol(M⁻¹)` the `Rᵀ` of a QR of `K⁻¹` (one triangular solve). The score
+  path's Cholesky step forms its factor the same way; `chol(inv(K Kᵀ))` stops being PD from
+  `cond(K) ~ 1e5` and raised `LinAlgError` in a dense block's early transient under PT (10/16
+  runs of a 48-d Gaussian). That transient is a separate, open problem: the hottest rung can stay
+  mis-adapted and diverge (6/16; `TODO.md`).
 * **A trust region of 1 nat per step** (`_geometric.MAX_LOG_STEP`, per coordinate or per
   eigen-direction) sits on top of the adaptive clip. Through a far-from-mode transient nearly
   every step is clipped, so the clip threshold climbs (to e^8.8 on kilpisjarvi). Unlike the score
@@ -1282,7 +1287,8 @@ configuration has somewhere to put it. For `"metropolis"`, `params["proposal"]` 
 | condition | method |
 |---|---|
 | an open bound, or declared `ordinal` with `n_i ≥ RW_MIN_VALUES` (3) | random walk, adapted |
-| `n_i < EXACT_MIN_VALUES` (4) | metropolis + marginal |
+| `n_i = 2` | metropolis + uniform: the proposal is the flip whatever the table, so nothing is learned |
+| `n_i = 3` (`< EXACT_MIN_VALUES`, 4) | metropolis + marginal |
 | `4 ≤ n_i ≤ EXACT_MAX_VALUES` (8) | exact |
 | `4 ≤ n_i ≤ EXACT_MAX_VALUES_ELEMENTWISE` (64) **and** elementwise | exact |
 | `n_i ≤ WIDE_SUPPORT` (64) | metropolis + marginal |

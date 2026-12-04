@@ -306,8 +306,12 @@ That proposal is **asymmetric**, so the plain Metropolis ratio is no longer vali
 Two properties fall out of that algebra rather than being arranged, and both are load bearing:
 
 * **It is identically zero for a binary coordinate.** With `p_b = 1 - p_a`, `g(a) = g(b)`. So a
-  binary parameter has nothing to adapt — not as a heuristic, as an identity — and the adapted and
-  unadapted samplers produce *the same draws*.
+  binary parameter has nothing to adapt — not as a heuristic, as an identity. In floating point the
+  identity is only approximate: a learned table's two entries need not sum to exactly 1, and
+  `log p` and `log1p(-p)` round differently, so the term comes out ulp-sized (up to ~1e-5 in
+  float32) and can flip a rare acceptance. Since 2026-12 the mixin therefore does **not own** a
+  two-valued parameter (its table stays uniform, the term exactly zero), and the factory does not
+  compose the mixin for binary labels at all (GPU warmup plan, Stage 1).
 * **It is identically zero for a uniform table.** So an un-adapted run is unchanged.
 
 Verified before implementation and kept as tests: on the enumerated single-coordinate kernel for an
@@ -358,7 +362,8 @@ against the same sampler without the mixin:
 | 8 | 5.94x | 7.14x | unchanged |
 
 At `k = 2` the draws are **bit-identical across the two arms on all 8 seeds** — the analytic
-identity above, confirmed at the measurement level. Divergences were 0 in every arm.
+identity above, confirmed at the measurement level (on runs this short; see the float caveat above,
+which is why a binary parameter is no longer adapted at all). Divergences were 0 in every arm.
 
 **The prediction going in was wrong, and the way it was wrong is the useful part.** I expected
 ~1.0x at `k = 3` and wrote that a large gain there would indicate a broken measurement. The

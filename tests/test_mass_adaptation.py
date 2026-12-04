@@ -156,7 +156,7 @@ def test_score_mass_samples_gaussian(artifacts_dir):
 
 def test_score_mass_clip_threshold_recorded():
     """The clip threshold is recorded once per warmup step (``warmup_log_clip()`` reports the
-    cross-coordinate mean of each iteration's per-coordinate thresholds; its update uses the
+    cross-coordinate median of each iteration's per-coordinate thresholds; its update uses the
     plain gain ``eta_n``). A diagonal block's threshold is now PER COORDINATE, initialised at
     ``log 1 = 0`` (each coordinate's own gradient is a single scalar, so its clip "dimension" is
     1 -- see ``mimcs/adaptation/score_mass.py``), not the old whole-block ``log d``."""
@@ -168,6 +168,40 @@ def test_score_mass_clip_threshold_recorded():
     assert abs(traj[0]) < 0.3                                # threshold initialised at log 1 = 0
     s.sample(200)
     assert s.warmup_log_clip().shape == (500,)              # sampling does not extend it
+
+
+def test_the_clip_trajectory_keeps_median_min_and_max_and_the_full_history_is_opt_in():
+    """Per update a block keeps three floats --- the median, minimum and maximum of its
+    per-coordinate thresholds --- instead of the whole ``(d,)`` vector, which on the bci LGCP's
+    5000-d field was 200 MB over warmup for a reading nobody took. The vector history is
+    ``score_mass_keep_clip_history=True``; both views must agree with each other."""
+    prob = correlated_gaussian(mean=[1.0, -2.0], cov=[[2.0, 1.4], [1.4, 1.5]])
+    s = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score")(prob.model, seed=0)
+    s.warmup(300)
+    (blk,) = s._sm_blocks.values()
+    assert blk.log_clip_history is None                       # off by default
+    med, lo, hi = (s.warmup_log_clip(stat=k) for k in ("median", "min", "max"))
+    assert med.shape == lo.shape == hi.shape == (300,)
+    assert np.all(lo <= med) and np.all(med <= hi) and np.any(lo < hi)
+    assert np.array_equal(s.warmup_log_clip(), med)           # median is the default
+    with pytest.raises(ValueError, match="stat"):
+        s.warmup_log_clip(stat="mean")
+
+    kept = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score",
+               score_mass_keep_clip_history=True)(prob.model, seed=0)
+    kept.warmup(300)
+    (kb,) = kept._sm_blocks.values()
+    full = np.asarray(kb.log_clip_history)
+    assert full.shape == (300, 2)
+    assert np.array_equal(np.median(full, axis=1), kept.warmup_log_clip())
+    assert np.array_equal(full.max(axis=1), kept.warmup_log_clip(stat="max"))
+    assert np.array_equal(kept.warmup_log_clip(), med), "keeping the history changed the chain"
+
+    dense = hmc(n_leapfrog=20, step_size=0.5, metric="dense", mass_adapt="score")(prob.model,
+                                                                                   seed=0)
+    dense.warmup(50)
+    d_med, d_lo, d_hi = (dense.warmup_log_clip(stat=k) for k in ("median", "min", "max"))
+    assert np.array_equal(d_med, d_lo) and np.array_equal(d_med, d_hi)   # one threshold
 
 
 def test_dense_score_mass_recovers_score_covariance():
@@ -183,6 +217,26 @@ def test_dense_score_mass_recovers_score_covariance():
     assert np.abs(L @ L.T - cov).max() < 0.6, f"L L^T {L @ L.T} not near cov {cov}"
 
 
+def test_inverse_factor_needs_no_positive_definite_inverse():
+    """``chol(M^{-1})`` from ``K = chol(M)`` by a QR of ``K^{-1}``: lower-triangular with a positive
+    diagonal and equal to ``chol(inv(K K^T))`` where that route works, and still exact
+    (``K^T L`` orthogonal, i.e. ``L L^T = M^{-1}``) at ``cond(K) = 1e8``, where that route raises."""
+    from mimcs.adaptation.score_mass import _inverse_factor, _lower_factor
+    d = 40
+    U, _ = np.linalg.qr(np.random.default_rng(0).standard_normal((d, d)))
+    for c in (10.0, 1e8):
+        K = _lower_factor(U * np.geomspace(1 / c, 1, d))      # cond(K) = c
+        L = _inverse_factor(K)
+        assert np.allclose(np.triu(L, 1), 0.0) and np.all(np.diag(L) > 0)
+        Q = K.T @ L
+        assert np.abs(Q @ Q.T - np.eye(d)).max() < 1e-12 * c
+        if c < 1e3:
+            assert np.allclose(L, np.linalg.cholesky(np.linalg.inv(K @ K.T)), rtol=1e-9, atol=0)
+        else:
+            with pytest.raises(np.linalg.LinAlgError):           # the control: the old route
+                np.linalg.cholesky(np.linalg.inv(K @ K.T))
+
+
 def test_dense_clip_threshold_starts_at_log_one():
     from mimcs.adaptation.score_mass import _ScoreBlock
     assert _ScoreBlock("dense", 50, 5.0, 0.75, 0.1, True, False).log_clip == 0.0
@@ -192,8 +246,9 @@ def test_a_large_dense_block_stays_conditioned_on_isotropic_scores():
     """A dense block at d = 100 fed iid N(0, I) scores --- the easiest stream there is, whose
     target is K = I. With the clip started at ``log d`` the first gradient (norm ~d / sqrt 2)
     passed unclipped, a unit-triangular K with O(0.3) off-diagonals came out exponentially
-    ill-conditioned, and forming chol(M^{-1}) raised LinAlgError within ~10 steps on 8/8 seeds
-    (1-6/8 already at d = 50). The control reproduces that with the old start."""
+    ill-conditioned (cond 1e17+ within ~10 steps; forming chol(M^{-1}) as chol(inv(K K^T)), as it
+    then was, raised LinAlgError on 8/8 seeds, 1-6/8 already at d = 50). The control reproduces
+    that with the old start."""
     import math
     from mimcs.adaptation.score_mass import _ScoreBlock
     d = 100
@@ -201,9 +256,12 @@ def test_a_large_dense_block_stays_conditioned_on_isotropic_scores():
 
     old = _ScoreBlock("dense", d, 5.0, 0.75, 0.1, True, False)
     old.log_clip = math.log(d)
-    with pytest.raises(np.linalg.LinAlgError):
-        for t, s in enumerate(scores):
+    old_peak = 1.0
+    with np.errstate(all="ignore"):
+        for t, s in enumerate(scores[:30]):
             old.update(s, t)
+            old_peak = max(old_peak, np.linalg.cond(old.K))
+    assert old_peak > 1e12, f"control: the log d start only reached cond {old_peak:.2e}"
 
     new = _ScoreBlock("dense", d, 5.0, 0.75, 0.1, True, False)
     peak = 1.0

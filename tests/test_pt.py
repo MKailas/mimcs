@@ -994,3 +994,19 @@ def test_the_evidence_guard_still_catches_a_real_mismatch():
     s.sample(10)
     with pytest.raises(ValueError, match="different"):
         normalize(_flat_model(dim=3), s)
+
+
+def test_the_rung_hosts_split_and_stack_in_one_compiled_dispatch_each():
+    """The per-rung hosts' inputs are sliced, and their outputs stacked back, by one jitted
+    function each (GPU warmup plan, Stage 1), not by ~``6 + L + 2P`` eager slices per rung and
+    ``K + 1`` dispatches per stacked leaf. Each must compile once for the run, and neither may
+    change the state's avals (weak type included): the kernel compiles once too. The values are
+    pinned bit for bit by ``tests/test_loop_golden.py``."""
+    from mimcs.adaptation import ScoreMassAdaptation
+    m = Model([EuclideanParameter("x", (3,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
+    s = parallel_tempering(m, n_temperatures=3, seed=0, adapt_mixins=(ScoreMassAdaptation,))
+    s.warmup(30)
+    s.sample(5)
+    assert [f._cache_size() for f in s._pt_split_jits.values()] == [1, 1]  # warmup, finalize
+    assert s._pt_stack_jit._cache_size() == 1
+    assert s._kernel_jit._cache_size() == 1

@@ -214,9 +214,11 @@ Per-pair swap acceptance rate is a diagnostic, not a nicety: it is the quantity 
 
 ### The K adaptation-only samplers
 
-Adaptation is where the "K separate samplers" idea earns its place. Rather than reimplement step-size and mass adaptation over a product state, `ParallelTempering` holds K ordinary sampler objects and uses them **only for their mixins**: after each product step it writes each temperature's slice into that sampler's state, runs its `_postprocess_hooks`, and reads the adapted `step_size` and `ham_params` back into the product state.
+Adaptation is where the "K separate samplers" idea earns its place. Rather than reimplement mass adaptation over a product state, `PerTemperatureAdaptation` (`pt/adaptation.py`) holds K lightweight hosts and uses them **only for their mixins**: after each product step it hands each host its temperature's slice as an `AdaptState`, runs the host's `_postprocess_hooks`, and stacks the adapted `ham_params` back into the product state. (The step size is global by default and adapted on the product chain itself; the centering adaptations are refused under tempering.)
 
-Every existing mixin — `RobbinsMonroStepSize`, `ScoreMassAdaptation`, `MassMatrixAdaptation`, the centering adaptations — then works per temperature, unmodified. This is the one place where the natural-but-unworkable design is exactly right, because adaptation is bookkeeping on a state, with none of the run-time-variable trip count that made K trajectory builders unworkable.
+The slicing and the stacking are each **one jitted dispatch** (`_split_rungs`, `_stack_params`; GPU warmup plan, Stage 1): every rung's coordinate, gradient, label and parameter rows, its β and its pre-swap move come out of one compiled call, and every adapted leaf goes back through another — where the eager version issued ~`6 + L + 2P` slices per rung and `K + 1` dispatches per stacked leaf. Being pure data movement, it is bit-for-bit the eager result.
+
+Every existing mass mixin — `ScoreMassAdaptation`, `MassMatrixAdaptation`, `LowRankAdaptation`, the learned and shaped metrics, the Hessian softness — then works per temperature, unmodified. This is the one place where the natural-but-unworkable design is exactly right, because adaptation is bookkeeping on a state, with none of the run-time-variable trip count that made K trajectory builders unworkable.
 
 ### Adapting the ladder
 
@@ -430,8 +432,8 @@ make the default spec work through it:
   it, including the factory default `ScoreMassAdaptation`; without it the hosts only supported
   `MassMatrixAdaptation`. Row `k` of a tempered potential's gradient is `beta_k · grad(V_k)` — the
   score of that rung's own target, which is what its mass should be fitted to.
-* `AdaptState` gained `move`, each rung's own HMC move: where its trajectory ended *before* the
-  swap minus where it started. The geometric mass target (doc 09) fits the spread of the kernel's
+* `AdaptState` gained each rung's own HMC move, as `start` and `end`: where its trajectory began,
+  and where it ended *before* the swap. The geometric mass target (doc 09) fits the spread of the kernel's
   moves, and a host never runs `_preprocess_hooks`. Reading the post-swap coordinate instead would
   hand it a replica exchange — a jump between modes, exactly the spread the conditional target
   leaves to the swaps. A sweep is a product of disjoint transpositions, so `apply_swaps` with the

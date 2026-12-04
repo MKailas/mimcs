@@ -9,15 +9,19 @@ The motivation is waste. In a ``k``-component mixture an ambiguous observation h
 on perhaps two labels, so a uniform proposal spends ``(k-2)/(k-1)`` of its attempts on labels of
 essentially zero density --- each costing a full log-density evaluation and each certain to be
 rejected. Proposing from the learned marginal spends them where the density is. The waste, and so
-the gain, grows with ``k``; at ``k = 2`` there is nothing to gain and this mixin provably changes
-nothing (see below).
+the gain, grows with ``k``; at ``k = 2`` there is nothing to gain --- the only candidate is the
+flip, whatever the table --- so this mixin does not adapt a two-valued parameter at all (below).
 
 **The proposal becomes asymmetric, and the sweep carries the Hastings term for it.** With
 ``q(a -> b) = p_b / (1 - p_a)``, the correction is ``g(cur) - g(prop)`` for
 ``g(v) = log p_v + log1p(-p_v)``. Two consequences fall out of that algebra rather than being
 arranged: it is identically **zero for a binary coordinate** (where ``p_b = 1 - p_a``, so
-``g(a) = g(b)``), and identically zero for a **uniform** table. So binary parameters and
-un-adapted runs are untouched, exactly.
+``g(a) = g(b)``), and identically zero for a **uniform** table. The second holds in floating point
+too --- the same expression on the same input --- but the first does not: a learned table's two
+entries need not sum to exactly 1, and ``log p`` and ``log1p(-p)`` round differently, so the term
+comes out ulp-sized rather than zero (up to ~1e-5 in float32) and can flip a rare acceptance. A
+two-valued parameter is therefore **not owned** by this mixin: its table stays uniform, its
+Hastings term exactly zero, and its proposal the flip it would be anyway.
 
 **Adaptation runs during warmup only**, and the estimate uses the library's shared Robbins--Monro
 gain (:mod:`mimcs.adaptation._stochastic`), which suits a pmf unusually well: the update
@@ -113,7 +117,10 @@ class DiscreteMarginalAdaptation:
         from ..samplers.discrete_updates import build_discrete_updaters
         owned = {u.name for u in build_discrete_updaters(self.model, self._dm_methods)
                  if u.uses_proposal_table}
-        return [p for p in self.model.discrete_parameters if p.name in owned]
+        # Two values (or one): the proposal is the flip whatever the table, so there is nothing
+        # to learn, and a learned table only adds float noise to the Hastings term (module doc).
+        return [p for p in self.model.discrete_parameters
+                if p.name in owned and int(p.upper_value - p.lower_value + 1) > 2]
 
     # --- the lane axis (1 ordinarily, one per rung under tempering) ---
 
@@ -168,8 +175,9 @@ class DiscreteMarginalAdaptation:
             if not owned:
                 # Every discrete parameter uses a method with no proposal to adapt. Say so once:
                 # the mixin is then pure overhead, and the factory would normally not compose it.
-                log.info("discrete marginal adaptation: no parameter uses a proposal table "
-                         "(every one is on an exact conditional update); nothing to adapt.")
+                log.info("discrete marginal adaptation: no parameter uses a proposal table worth "
+                         "learning (each is on an exact conditional update, or has two values, "
+                         "where the proposal is the flip anyway); nothing to adapt.")
             self._dm_hat = {
                 p.name: jnp.full((self._dm_lanes, p.size,
                                   int(p.upper_value - p.lower_value + 1)),

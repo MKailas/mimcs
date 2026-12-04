@@ -398,6 +398,48 @@ def test_nuts_plus_gibbs_recovers_the_marginal_label_probability():
     assert abs(z.mean() - exact) < 0.03
 
 
+def _signature(state):
+    return [(jax.tree_util.keystr(p), str(jax.typeof(x)))
+            for p, x in jax.tree.leaves_with_path(state) if isinstance(x, jax.Array)]
+
+
+@pytest.mark.parametrize("scan, base", [
+    ("systematic", "static"), ("random", "static"), ("systematic", "rwm")])
+def test_a_gibbs_sweep_keeps_the_state_signature_so_the_kernel_compiles_once(scan, base):
+    """The sweep's ``log_prob`` is per lane, ``(1,)`` untempered. The terminal ``_after_discrete``
+    stored it verbatim over the scalar the base initialises, so the second call of the kernel saw
+    a new signature and compiled again (and under RandomWalkMH a third time, its acceptance
+    diagnostics broadcasting to ``(1,)``, which left them ragged and ``diagnostics()`` raising).
+    The control restores that verbatim store."""
+    from mimcs.samplers import RandomScanMetropolisWithinGibbs
+    w = jnp.asarray([0.2, 0.5, 0.3])
+    disc = Model([], {"p": lambda v: jnp.sum(jnp.log(w[v["z"]]))},
+                 discrete_parameters=[IntegerParameter("z", (3,), lower=0, upper=2)])
+    mixed = Model([EuclideanParameter("x", (2,))],
+                  {"p": lambda v: -0.5 * jnp.sum((v["x"] - v["z"]) ** 2)},
+                  discrete_parameters=[IntegerParameter("z", (2,), lower=0, upper=2)])
+    sweep = {"systematic": SystematicScanMetropolisWithinGibbs,
+             "random": RandomScanMetropolisWithinGibbs}[scan]
+    algo, m = (StaticContinuous, disc) if base == "static" else (RandomWalkMH, mixed)
+
+    class Verbatim(algo):                                    # the control: the old terminal hook
+        def _after_discrete(self, state, log_prob):
+            return state._replace(log_prob=log_prob)
+
+    for cls, compiles in ((algo, 1), (Verbatim, None)):
+        s = make_sampler_class(sweep, cls)(m, m.default_sample(), seed=0)
+        before = _signature(s.state)
+        s.warmup(5)
+        s.sample(5)
+        if compiles is None:
+            assert s._kernel_jit._cache_size() > 1 and _signature(s.state) != before
+        else:
+            assert s._kernel_jit._cache_size() == compiles
+            assert _signature(s.state) == before
+            assert np.asarray(s.get_samples_flat()).shape[0] == 5
+            assert all(len(v) == 10 for v in s.diagnostics("all").values())   # not ragged
+
+
 def test_a_sampler_that_cannot_move_labels_refuses_the_model():
     """Frozen labels are invisible in every diagnostic the library prints, so this raises."""
     m, _ = _mixed_model()
@@ -449,10 +491,11 @@ def test_the_factory_accepts_a_discrete_model():
     from mimcs.factory import analyze, make_sampler
     m, _ = _mixed_model()
     # `z` is binary, so the rule leaves it on the Metropolis sweep: the always-flip proposal
-    # Peskun-dominates exact conditional Gibbs there. Worth pinning here rather than only in the
-    # factory file, because "binary got upgraded" is invisible in every diagnostic we print.
+    # Peskun-dominates exact conditional Gibbs there, and it is the flip whatever a learned
+    # marginal says, so none is learned. Worth pinning here rather than only in the factory file,
+    # because "binary got upgraded" is invisible in every diagnostic we print.
     assert [(d.kind, d.params) for d in analyze(m).discrete] == [
-        ("metropolis", {"proposal": "marginal"})]
+        ("metropolis", {"proposal": None})]
     s = make_sampler(m, seed=0)
     assert isinstance(s, SystematicScanMetropolisWithinGibbs)
     assert type(s).handles_discrete
