@@ -1,0 +1,517 @@
+"""Replay oracles for the ported adaptations (GPU warmup plan, Stage 2 point 3).
+
+Each ported mixin's Adapter is held, open loop, against its legacy NumPy mixin
+(``tests/_legacy_adaptation.py``) on one recorded stream (``tests/_replay.py``): at x64 every
+adapted quantity agrees to <= 1e-10, and a perturbed adapter must not (the control). At float32 the
+drift against the float64 reference is checked loosely on benign configurations --- the precision
+change the port makes for a float32 user --- and the stiff cases are left to
+``experiments/port_replay``.
+"""
+
+import sys
+import pathlib
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import _legacy_adaptation as legacy                                   # noqa: E402
+from _replay import Stream, capture, replay, rel, worst              # noqa: E402
+
+from mimcs import config
+from mimcs.hmc import NUTS
+from mimcs.model import EuclideanParameter, Model
+from mimcs.samplers import Adapter, adapter_mixin, make_sampler_class
+
+
+@pytest.fixture
+def x64():
+    was = config.x64_enabled()
+    config.enable_x64(True)
+    try:
+        yield
+    finally:
+        config.enable_x64(was)
+
+
+def _gauss(d=3):
+    return Model([EuclideanParameter("x", (d,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
+
+
+# --- the harness itself ---------------------------------------------------------------------- #
+
+class _ToyRM(Adapter):
+    name = "toy_rm"
+
+    def init(self, state):
+        return {"n": jnp.zeros((), jnp.int32)}
+
+    def step(self, a, state, info):
+        n = a["n"] + 1
+        log_step = jnp.log(state.step_size) + (n + 5.0) ** -0.6 * (
+            info.raw.diagnostics["accept_prob"] - 0.8)
+        return {"n": n}, state._replace(step_size=jnp.exp(log_step)), {}
+
+
+@adapter_mixin(lambda owner: _ToyRM())
+class ToyRM:
+    pass
+
+
+def test_capture_is_deterministic_and_replay_reproduces_a_closed_loop_run(x64):
+    """The harness: the same reference run captures the same stream twice, and replaying a
+    toy adapter over the stream of its own (in-chain) run reproduces that run's step sizes
+    exactly --- the open loop sees what the closed loop saw."""
+    cls = make_sampler_class(ToyRM, NUTS)
+    m = _gauss()
+
+    def build():
+        return cls(m, init_position=m.default_sample(), seed=2, step_size=0.3,
+                   fuse_adapters=False)
+
+    ext = lambda s, st: {"step": st.step_size}
+    a, b = capture(build(), 60, ext), capture(build(), 60, ext)
+    assert len(a) == 60
+    assert all(np.array_equal(x["step"], y["step"]) for x, y in zip(a.out, b.out))
+    assert all(np.array_equal(x.coordinate, y.coordinate) for x, y in zip(a.raw, b.raw))
+    out = replay(_ToyRM(), a)
+    assert worst({"step": (st.step_size, o["step"])} for (st, _, _), o in zip(out, a.out)) \
+        == {"step": 0.0}
+
+
+def test_rel_is_normwise_and_strict_about_non_finite_entries():
+    assert rel([1.0, 2.0], [1.0, 2.0]) == 0.0
+    assert rel([1.0, 1e-30], [1.0, 0.0]) < 1e-29             # a near-zero entry does not blow up
+    assert rel([1.0, np.inf], [1.0, np.inf]) == 0.0
+    assert rel([1.0, np.nan], [1.0, 2.0]) == np.inf
+
+
+# --- step size ---------------------------------------------------------------------------------- #
+
+def _step_size_reference(kind, seed=1):
+    from mimcs.testing import correlated_gaussian, neal_funnel
+    from mimcs.testing.runner import DEFAULT_ERROR_THRESHOLDS, _walnuts_build
+    if kind == "line_search":
+        m = neal_funnel(dim=3).model
+        cls = make_sampler_class(legacy.LineSearchStepSizeAdaptation, NUTS)
+        return _walnuts_build(cls, m, seed, metric="diagonal", schedule=None,
+                              error_thresholds=DEFAULT_ERROR_THRESHOLDS, init=None,
+                              step_size=0.5, target_accept=0.8)
+    if kind == "pt_vector":
+        from mimcs.pt import parallel_tempering
+        return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=seed,
+                                  adapt_ladder=False, selection="independent",
+                                  per_temperature_step_size=True, target_accept=0.8,
+                                  extra_mixins=(legacy.RobbinsMonroStepSize,))
+    m = correlated_gaussian().model
+    cls = make_sampler_class(legacy.RobbinsMonroStepSize, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.5, target_accept=0.8,
+               accelerated=(kind == "kesten"))
+
+
+def _step_size_adapter(ref, **override):
+    from mimcs.adaptation.step_size import _StepSizeAdapter
+    opts = dict(signal=ref._step_size_signal_key if hasattr(ref, "_step_size_signal_key") else
+                ("proxy_accept_prob" if isinstance(ref, legacy.LineSearchStepSizeAdaptation)
+                 else "accept_prob"),
+                target=ref._target_accept, rate=ref._ss_rate, kappa=ref._ss_kappa, n0=ref._ss_n0,
+                accelerated=ref._ss_accelerated)
+    opts.update(override)
+    return _StepSizeAdapter(**opts)
+
+
+def _step_pairs(out, stream):
+    return [{"step_size": (st.step_size, o["step"])} for (st, _, _), o in zip(out, stream.out)]
+
+
+@pytest.mark.parametrize("kind", ["rm", "kesten", "line_search", "pt_vector"])
+def test_step_size_port_replays_the_legacy_adaptation(kind, x64):
+    ref = _step_size_reference(kind)
+    stream = capture(ref, 300, lambda s, st: {"step": st.step_size})
+    ad = _step_size_adapter(ref)
+    got = worst(_step_pairs(replay(ad, stream), stream))
+    assert got["step_size"] <= 1e-10, got
+    control = worst(_step_pairs(replay(_step_size_adapter(ref, kappa=ref._ss_kappa + 0.01),
+                                       stream), stream))
+    assert control["step_size"] > 1e-6, control                # the comparison is not vacuous
+
+
+def test_step_size_port_at_float32_tracks_the_float64_reference(x64):
+    """Open loop the step size is recomputed from the reference's own previous value every
+    iteration, so float32 costs only its own rounding: no accumulation."""
+    from _replay import to_f32
+    ref = _step_size_reference("rm")
+    stream = capture(ref, 300, lambda s, st: {"step": st.step_size})
+    config.enable_x64(False)
+    got = worst(_step_pairs(replay(_step_size_adapter(ref), stream, cast=to_f32), stream))
+    assert got["step_size"] <= 1e-5, got
+
+
+def test_kesten_counts_per_rung_for_a_per_rung_step_size():
+    """New with the port: Kesten under a per-rung step size (the legacy mixin's float() of a
+    (K,) error raised). Each rung's counter advances on its own sign flips."""
+    from mimcs.adaptation.step_size import _StepSizeAdapter
+    from collections import namedtuple
+    S = namedtuple("S", ["diagnostics", "step_size"])
+    ad = _StepSizeAdapter("accept_prob", 0.5, 1.0, 0.6, 5.0, accelerated=True)
+    st = S({"accept_prob": jnp.zeros(3)}, jnp.ones(3))
+    a = ad.init(st)
+    for acc in ([0.9, 0.1, 0.9], [0.1, 0.1, 0.9], [0.9, 0.9, 0.1]):
+        a, st, _ = ad.step(a, S({"accept_prob": jnp.asarray(acc)}, st.step_size), None)
+    assert a["count"].tolist() == [2, 1, 1]
+
+
+# --- discrete ----------------------------------------------------------------------------------- #
+
+def _mixture(k=3, per=6):
+    """The loop golden's 3-valued mixture: a live marginal table."""
+    from mimcs.model import IntegerParameter
+    rng = np.random.default_rng(0)
+    y = np.concatenate([rng.normal(3.0 * (j - (k - 1) / 2), 1.0, per) for j in range(k)])
+
+    def lp(v):
+        return -0.5 * jnp.sum((y - v["mu"][v["z"]]) ** 2) - 0.5 * jnp.sum(v["mu"] ** 2)
+
+    return Model([EuclideanParameter("mu", (k,))], {"p": lp},
+                 discrete_parameters=[IntegerParameter("z", (k * per,), lower=0, upper=k - 1)])
+
+
+def _marginal_case(kind, mixin, seed=1, **kw):
+    from mimcs.samplers import SystematicScanMetropolisWithinGibbs as Gibbs
+    m = _mixture()
+    if kind == "pt":
+        from mimcs.pt import parallel_tempering
+        return parallel_tempering(m, n_temperatures=3, seed=seed, adapt_ladder=False,
+                                  extra_mixins=(mixin,), discrete_min_samples=10, **kw)
+    cls = make_sampler_class(mixin, Gibbs, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.2,
+               discrete_min_samples=10, **kw)
+
+
+def _ported_adapter(sampler, cls):
+    return sampler._adapter_of(cls)
+
+
+@pytest.mark.parametrize("kind", ["plain", "pt"])
+def test_discrete_marginal_port_replays_the_legacy_adaptation(kind, x64):
+    from mimcs.adaptation import DiscreteMarginalAdaptation as Ported
+    ref = _marginal_case(kind, legacy.DiscreteMarginalAdaptation)
+    ext = lambda s, st: {"table": st.discrete_proposal_params["z"], "hat": s._dm_hat["z"]}
+    stream = capture(ref, 250, ext)
+
+    def pairs(ad):
+        return [{"table": (st.discrete_proposal_params["z"], o["table"]),
+                 "hat": (a["hat"]["z"], o["hat"])}
+                for (st, a, _), o in zip(replay(ad, stream), stream.out)]
+
+    ad = _ported_adapter(_marginal_case(kind, Ported), Ported)
+    got = worst(pairs(ad))
+    assert max(got.values()) <= 1e-10, got
+    ad.kappa += 0.01
+    control = worst(pairs(ad))
+    assert control["hat"] > 1e-6 and control["table"] > 1e-6, control
+
+
+def _walk_case(mixin, seed=1):
+    from mimcs.model import IntegerParameter
+    from mimcs.samplers import SystematicScanMetropolisWithinGibbs as Gibbs, StaticContinuous
+    a, b = IntegerParameter("a", (3,)), IntegerParameter("b", (2,), lower=0)
+    m = Model([], {"lp": lambda v: jnp.sum(-jnp.abs(v["a"] - 3.0) / 15.0)
+                   + jnp.sum(v["b"] * jnp.log(0.5) - jax.scipy.special.gammaln(v["b"] + 1.0))},
+              discrete_parameters=[a, b])
+    cls = make_sampler_class(mixin, Gibbs, StaticContinuous)
+    return cls(m, {}, seed=seed, discrete_update={"a": "random_walk", "b": "random_walk"})
+
+
+def test_discrete_random_walk_port_replays_the_legacy_adaptation(x64):
+    from mimcs.adaptation import DiscreteRandomWalkAdaptation as Ported
+    ref = _walk_case(legacy.DiscreteRandomWalkAdaptation)
+    ext = lambda s, st: {n: st.discrete_proposal_params[n]["log_scale"] for n in ("a", "b")} | {
+        f"pooled_{n}": s._rw_pooled[n] for n in ("a", "b")}
+    stream = capture(ref, 300, ext)
+
+    def pairs(ad):
+        return [{**{n: (st.discrete_proposal_params[n]["log_scale"], o[n]) for n in ("a", "b")},
+                 **{f"pooled_{n}": (a["pooled"][n], o[f"pooled_{n}"]) for n in ("a", "b")}}
+                for (st, a, _), o in zip(replay(ad, stream), stream.out)]
+
+    ad = _ported_adapter(_walk_case(Ported), Ported)
+    got = worst(pairs(ad))
+    assert max(got.values()) <= 1e-10, got
+    ad.kappa += 0.01
+    control = worst(pairs(ad))
+    assert control["a"] > 1e-6, control
+
+
+# --- score mass --------------------------------------------------------------------------------- #
+
+def _gauss4():
+    """A 4-d Gaussian with scales 0.5-3 and correlations up to 0.6 (d > 2, so the dense
+    multiplicative step takes its QR path)."""
+    sd = np.array([0.5, 1.0, 2.0, 3.0])
+    R = np.array([[1, .6, .2, 0], [.6, 1, .3, .1], [.2, .3, 1, -.4], [0, .1, -.4, 1]])
+    P = jnp.asarray(np.linalg.inv(sd[:, None] * R * sd[None, :]))
+    return Model([EuclideanParameter("x", (4,))], {"lp": lambda p: -0.5 * p["x"] @ P @ p["x"]})
+
+
+SCORE_CASES = {
+    "diagonal": dict(),
+    "dense_cholesky": dict(metric="dense"),
+    "dense_multiplicative": dict(metric="dense", score_mass_dense_step="multiplicative"),
+    "geometric_diagonal": dict(mass_target="geometric"),
+    "geometric_dense": dict(metric="dense", mass_target="geometric"),
+    "geometric_marginal": dict(mass_target="geometric", geometric_spread="marginal"),
+    "ema_diagonal": dict(mass_ema=True),
+    "ema_warmup_dense": dict(metric="dense", mass_ema_warmup=True),
+    "lr_1_over_d_uncentred": dict(score_mass_lr_const="1/d", score_mass_center_grad=False),
+}
+
+_BLOCK_FIELDS = ("log_mass", "K", "S", "K_logdiag", "mean_grad", "mean_spread", "log_clip")
+
+
+def _score_case(mixin, opts, seed=1):
+    m = _gauss4()
+    cls = make_sampler_class(mixin, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.4, **opts)
+
+
+def _score_extract(s, st):
+    b = s._sm_blocks["T"]
+    out = {"written": st.ham_params["T"]}
+    for f in _BLOCK_FIELDS:
+        if hasattr(b, f):
+            out[f] = np.asarray(getattr(b, f))
+    if b.ema is not None:
+        out["ema"] = b.ema.value()
+    return out
+
+
+def _score_pairs(stream, out):
+    from mimcs.adaptation.score_mass import _from_log_j
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"]["T"]
+        p = {"written": (st.ham_params["T"], o["written"])}
+        for f in _BLOCK_FIELDS:
+            if f in o and f in b:
+                p[f] = (b[f], o[f])
+        if "ema" in o:
+            dense = np.ndim(b["ema"]) == 2
+            p["ema"] = (np.asarray(_from_log_j(b["ema"], dense)), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(SCORE_CASES))
+def test_score_mass_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    opts = SCORE_CASES[case]
+    stream = capture(_score_case(legacy.ScoreMassAdaptation, opts), 400, _score_extract)
+    ad = _ported_adapter(_score_case(Ported, opts), Ported)
+    got = worst(_score_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_score_pairs(stream, replay(ad, stream)))
+    assert control["written"] > 1e-6, control
+
+
+def test_score_mass_port_records_the_clip_and_trust_region(x64):
+    """The clip statistics (median, min, max per iteration) and the trust region's capped flags
+    are records; the legacy kept them as lists on the block."""
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    opts = SCORE_CASES["geometric_diagonal"]
+    ref = _score_case(legacy.ScoreMassAdaptation, opts)
+    stream = capture(ref, 400, _score_extract)
+    ad = _ported_adapter(_score_case(Ported, opts), Ported)
+    out = replay(ad, stream)
+    stats = np.stack([rec["T/clip"] for _, _, rec in out])
+    assert rel(stats, np.asarray(ref._sm_blocks["T"].log_clip_stats)) <= 1e-10
+    capped = [i + 1 for i, (_, _, rec) in enumerate(out) if rec["T/capped"]]
+    assert capped == ref._sm_blocks["T"].capped
+
+
+def test_score_mass_port_on_pt_hosts_replays_the_window_and_its_restarts(x64):
+    """Under PT a rung host hands the adapter its own start/end and `replaced`; the window
+    restarts on a swap. Every host's stream replays against the legacy per-rung mixin."""
+    from _replay import capture_hosts
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    from mimcs.pt import parallel_tempering
+    from mimcs.testing import correlated_gaussian
+
+    def pt(mixin):
+        return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=4,
+                                  beta_min=0.3, adapt_mixins=(mixin,), mass_target="geometric",
+                                  geometric_lag=3)
+
+    ref = pt(legacy.ScoreMassAdaptation)
+    streams = capture_hosts(ref, 120, _score_extract)
+    assert sum(bool(r.replaced) for st in streams for r in st.raw) >= 3, "no swaps: vacuous"
+    ported = pt(Ported)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_score_pairs(stream, replay(ad, stream)))
+        assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- learned metric ----------------------------------------------------------------------------- #
+
+def _metric_case(mixin, expr, algo=None, seed=1, pt=False, model=None, learned=("x",)):
+    """A factory-built learned-metric sampler with ``mixin`` as its MetricAdaptation (the legacy
+    reference or the port). ``fuse_adapters=False`` keeps the reference's other (ported) adapters
+    in-chain, so the loop still calls ``_kernel_jit`` and the stream can be captured."""
+    import mimcs.factory.build as B
+    from mimcs.factory import analyze
+    from mimcs.testing import neal_funnel_blocks
+    saved = B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS
+    B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = mixin, saved[1] + (mixin,)
+    try:
+        m = model or neal_funnel_blocks(dim=4, scale=3.0).model
+        spec = analyze(m, blocks=[["v"], ["x"]] if model is None else None)
+        for b in spec.blocks:
+            if tuple(b.names) == tuple(learned):
+                b.kind, b.params = "learned_metric", {"metric": expr}
+        spec.terminate = None
+        spec.algo_kwargs = {**spec.algo_kwargs, "fuse_adapters": False, **(algo or {})}
+        if pt:
+            spec.base = "pt_nuts"
+            spec.tempering_params = {"n_temperatures": 3, "beta_min": 0.5}
+        return spec.build(seed=seed)
+    finally:
+        B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = saved
+
+
+def _metric_extract(kid):
+    def ext(s, st):
+        out = {"written": jax.tree.leaves(st.ham_params[kid]),
+               "params": jax.tree.leaves(s._metric_params[kid]),
+               "log_clip": np.asarray(s._metric_log_clip[kid]),
+               "shared_clip": np.asarray(s._metric_shared_clip[kid]),
+               "nonfinite": s._metric_nonfinite.get(kid, 0),
+               "capped": s._metric_capped.get(kid, 0)}
+        if kid in s._metric_ema:
+            out["ema"] = jax.tree.leaves(s._metric_ema[kid])
+        if s._metric_mean_grad is not None:
+            out["mean_grad"] = np.asarray(s._metric_mean_grad)
+        return out
+    return ext
+
+
+def _metric_pairs(stream, out, kid):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"][kid]
+        p = {"written": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.ham_params[kid])]),
+                         np.concatenate([np.ravel(x) for x in o["written"]])),
+             "params": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(b["params"])]),
+                        np.concatenate([np.ravel(x) for x in o["params"]])),
+             "log_clip": (b["log_clip"], o["log_clip"]),
+             "shared_clip": (b["shared_clip"], o["shared_clip"]),
+             "counts": (np.asarray([b["nonfinite"], b["capped"]], float),
+                        np.asarray([o["nonfinite"], o["capped"]], float))}
+        if "ema" in o:
+            p["ema"] = (np.concatenate([np.ravel(x) for x in jax.tree.leaves(b["ema"])]),
+                        np.concatenate([np.ravel(x) for x in o["ema"]]))
+        if "mean_grad" in o:
+            p["mean_grad"] = (a["mean_grad"], o["mean_grad"])
+        pairs.append(p)
+    return pairs
+
+
+def _exprs():
+    from mimcs.hmc.metric_expr import Exp
+    return {
+        "funnel": Exp("v"),
+        "shared": Exp("v", shared_weights=(0,)) + Exp(shared_bias=(0,)),
+    }
+
+
+METRIC_CASES = {
+    "kl": ("funnel", {}),
+    "kl_shared_leaves": ("shared", {}),
+    "ema_warmup": ("funnel", {"mass_ema_warmup": True}),
+    "centred": ("funnel", {"metric_center_grad": True}),
+    "geometric": ("funnel", {"mass_target": "geometric"}),
+    "geometric_split_lag2": ("funnel", {"mass_target": "geometric", "metric_geometric_lag": 2,
+                                        "geometric_metric_point": "split"}),
+    "geometric_marginal_shared": ("shared", {"mass_target": "geometric",
+                                             "geometric_spread": "marginal"}),
+}
+
+
+@pytest.mark.parametrize("case", list(METRIC_CASES))
+def test_metric_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import MetricAdaptation as Ported
+    expr_key, algo = METRIC_CASES[case]
+    expr = _exprs()[expr_key]
+    stream = capture(_metric_case(legacy.MetricAdaptation, expr, algo), 300, _metric_extract("x"))
+    ad = _ported_adapter(_metric_case(Ported, expr, algo), Ported)
+    got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert control["params"] > 1e-6, control
+
+
+def test_metric_port_trust_region_binds_and_replays(x64):
+    """A geometric metric started far from its fixed point (a large initial bias): the trust
+    region binds through the transient, and the port's capped count matches the legacy's."""
+    from mimcs.adaptation import MetricAdaptation as Ported
+    from mimcs.hmc.metric_expr import Exp
+    expr, algo = Exp("v"), {"mass_target": "geometric"}
+
+    def build(mixin):
+        s = _metric_case(mixin, expr, algo, seed=2)
+        hp = dict(s.state.ham_params)
+        hp["x"] = jax.tree.map(lambda w: w + 6.0 if w.ndim == 1 else w, hp["x"])   # bias: M ~ e^6
+        s.state = s.state._replace(ham_params=hp)
+        return s
+
+    ref = build(legacy.MetricAdaptation)
+    stream = capture(ref, 200, _metric_extract("x"))
+    assert stream.out[-1]["capped"] >= 3, "the trust region never bound: vacuous"
+    ad = _ported_adapter(build(Ported), Ported)
+    got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert max(got.values()) <= 1e-10, got
+
+
+def test_metric_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import MetricAdaptation as Ported
+    from mimcs.hmc.metric_expr import Exp
+    ref = _metric_case(legacy.MetricAdaptation, Exp("v"), {"mass_target": "geometric"}, pt=True)
+    streams = capture_hosts(ref, 100, _metric_extract("x"))
+    ported = _metric_case(Ported, Exp("v"), {"mass_target": "geometric"}, pt=True)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+        assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- float32: what the port changes for a float32 user ------------------------------------------ #
+
+@pytest.mark.parametrize("case", ["score:diagonal", "score:dense_cholesky",
+                                  "score:dense_multiplicative", "metric:kl_shared_leaves"])
+def test_float32_adaptation_tracks_the_float64_reference(case, x64):
+    """The adapter traced in float32 on the stream cast to float32, against the float64 legacy
+    reference. On these benign targets the SGD is contractive, so rounding does not accumulate:
+    measured over 1000 iterations the written mass / metric stays within 1.3e-6 everywhere
+    (predicted <= 1e-4). The stiff targets are experiments/port_replay's."""
+    from _replay import to_f32
+    from mimcs.adaptation import MetricAdaptation, ScoreMassAdaptation
+    kind, name = case.split(":")
+    if kind == "score":
+        opts = SCORE_CASES[name]
+        stream = capture(_score_case(legacy.ScoreMassAdaptation, opts), 300, _score_extract)
+        ad = _ported_adapter(_score_case(ScoreMassAdaptation, opts), ScoreMassAdaptation)
+        pairs = lambda out: _score_pairs(stream, out)
+    else:
+        ek, algo = METRIC_CASES[name]
+        stream = capture(_metric_case(legacy.MetricAdaptation, _exprs()[ek], algo), 300,
+                         _metric_extract("x"))
+        ad = _ported_adapter(_metric_case(MetricAdaptation, _exprs()[ek], algo), MetricAdaptation)
+        pairs = lambda out: _metric_pairs(stream, out, "x")
+    config.enable_x64(False)
+    got = worst(pairs(replay(ad, stream, cast=to_f32)))
+    assert got["written"] <= 1e-5, got

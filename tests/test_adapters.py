@@ -162,13 +162,41 @@ def test_the_decorator_refuses_a_mixin_that_writes_its_own_postprocess_hook():
                 return super()._postprocess_hooks(state)
 
 
-def test_no_factory_sampler_has_an_adapter_yet():
-    """The canary for Stage 2 point 2: nothing in-tree is ported, so every chain is legacy (and
-    the loop golden is bitwise). Each port in point 3 updates this list."""
+def test_factory_samplers_run_the_ported_mixins_as_adapters():
+    """The running record of Stage 2 point 3: which in-tree mixins are ported, and how the
+    factory's default sampler runs them. Each port updates this test. With the step size and the
+    score mass ported and nothing legacy below them (termination sits above), both are fused into
+    the kernel's program."""
+    from mimcs.adaptation import RobbinsMonroStepSize, ScoreMassAdaptation
     from mimcs.factory import analyze
     from mimcs.testing import correlated_gaussian
     s = analyze(correlated_gaussian().model).build(seed=0)
-    assert s._adapters() == []
+    assert [a.name for a in s._adapters()] == ["score_mass", "step_size"]
+    assert s._adapter_mode(ScoreMassAdaptation) == "fused"
+    assert s._adapter_mode(RobbinsMonroStepSize) == "fused"
+
+
+def test_a_round_two_learned_metric_sampler_fuses_its_whole_adaptation():
+    """bci r2's shape: a learned metric, a diagonal score-mass block, the line-search step size
+    and the classifier termination. With metric, score mass and step size ported, all three run
+    inside the kernel's program; termination (legacy, outermost) stays on the host above them."""
+    from mimcs.adaptation import (ClassifierTermination, LineSearchStepSizeAdaptation,
+                                  MetricAdaptation, ScoreMassAdaptation)
+    from mimcs.factory import analyze
+    from mimcs.hmc.metric_expr import Exp
+    from mimcs.testing import neal_funnel_blocks
+    spec = analyze(neal_funnel_blocks(dim=4, scale=3.0).model, blocks=[["v"], ["x"]])
+    for b in spec.blocks:
+        if b.names == ["x"]:
+            b.kind, b.params = "learned_metric", {"metric": Exp("v")}
+    spec.integrator = "line_search"
+    s = spec.build(seed=0)
+    assert isinstance(s, ClassifierTermination) and isinstance(s, LineSearchStepSizeAdaptation)
+    assert sorted(a.name for a in s._fused()) == ["metric", "score_mass", "step_size"]
+    for cls in (MetricAdaptation, ScoreMassAdaptation, LineSearchStepSizeAdaptation):
+        assert s._adapter_mode(cls) == "fused"
+    s.warmup(30)
+    assert s._program_jit is not None and s._kernel_jit._cache_size() == 0
 
 
 # --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #

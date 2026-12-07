@@ -82,7 +82,7 @@ transition — where an averaged mass is frozen), and `_initialize_hooks` (once,
 `sampler.initialize()`, before warmup). Termination mixins additionally vote through
 `should_stop()`.
 
-A *legacy* mixin (every in-tree mixin today) stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._step_size_accum`, `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state.
+A *legacy* mixin stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state. Ported (GPU plan Stage 2 point 3): `RobbinsMonroStepSize` / `LineSearchStepSizeAdaptation`, `ScoreMassAdaptation`, `MetricAdaptation`, `DiscreteMarginalAdaptation`, `DiscreteRandomWalkAdaptation`. Still legacy: the covariance / low-rank / shaped / relativistic masses, softness, centering and the unit-vector chart, termination, and the PT per-rung hosts and ladder.
 
 ### Adapters: adaptation as pure JAX, and the legacy shim
 
@@ -131,7 +131,14 @@ rung hosts run before the ladder's reseed. So an adapter runs in one of two ways
   in-chain (debugging; an oracle for the fused path). A PT rung host runs adapters in-chain.
 
 With no adapter the loop is exactly the legacy one (`_kernel_jit`, the same calls in the same
-order), and `tests/test_loop_golden.py` pins it bitwise. Measured on CPU: fused and in-chain runs
+order), and `tests/test_loop_golden.py` pins it bitwise.
+
+**Ports and their oracle.** A port is held, open loop, against its legacy mixin frozen in
+`tests/_legacy_adaptation.py` on one recorded stream (`tests/_replay.py`, `tests/test_port_replay.py`):
+at x64 every adapted quantity agrees to ≤ 1e-10 (measured 1e-16–1e-14), a perturbed adapter must
+not, and float32 is checked against the float64 reference (≤ 1.3e-6 over 1000 iterations on benign
+targets; the stiff ones are an experiment). A port's adaptation runs in the run's own precision ---
+float32 unless x64 --- where the legacy NumPy ran float64 throughout. Measured on CPU: fused and in-chain runs
 are bitwise equal, and so is the kernel inside the program against `_kernel_jit` alone
 (`tests/test_adapters.py`).
 

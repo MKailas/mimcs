@@ -151,7 +151,7 @@ class Sampler:
 
 1. **Sample storage.** If the sampler decides the current state is a sample to be retained (not discarded as part of adaptation), it appends `state.sample` to the sample store. The decision of whether to save is made here, not inside the kernel.
 
-2. **Adaptation updates.** Compute running statistics from the accepted sample (mean, covariance, acceptance rate) and update the Python-side adaptation state. The adaptation state is held by the `Sampler` object itself, not in the JAX state.
+2. **Adaptation updates.** Compute running statistics from the accepted sample (mean, covariance, acceptance rate) and update the adaptation state: on the `Sampler` object for a legacy mixin, or an adapter's state beside the JAX state for a ported one (doc 02, "Adapters"; a fused adapter has already run inside the kernel's program by the time the chain reaches it).
 
 3. **Hyperparameter updates.** Apply adaptation schedules to kernel hyperparameters embedded in `state` (step size, mass matrix, chart hyperparameters). If updated, return a new state with the modified fields via `_replace`. Chart hyperparameter updates follow the same pattern as mass matrix updates: compute new values from Python-side accumulators, write into `state.chart_hyperparams` as a new tuple. Because the structure of `chart_hyperparams` is fixed (same pytree shape throughout the run), this does not trigger JIT recompilation.
 

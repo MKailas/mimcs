@@ -436,7 +436,11 @@ class BaseSampler(AdapterRunner):
     def _adapter_mode(self, cls) -> str:
         """Fused if no legacy postprocess hook lies below ``cls`` in the MRO (its work then
         precedes every legacy hook's anyway), else in-chain. Decided once per class."""
-        return _adapter_modes(type(self), self._fuse_adapters).get(cls, "in_chain")
+        modes = _adapter_modes(type(self), self._fuse_adapters)
+        for c in cls.__mro__:            # a subclass inherits the decorated class's hooks
+            if c in modes:
+                return modes[c]
+        return "in_chain"
 
     def _fused(self) -> list:
         """The fused adapters, in work order (base-first)."""

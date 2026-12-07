@@ -13,6 +13,7 @@ import numpy as np
 import jax.numpy as jnp
 
 from mimcs.adaptation import RobbinsMonroStepSize
+from mimcs.samplers.adapters import AdapterRunner
 from mimcs.samplers.base import Phase
 from mimcs.testing import correlated_gaussian, hmc, evaluate
 
@@ -22,13 +23,17 @@ from mimcs.testing import correlated_gaussian, hmc, evaluate
 _FakeState = namedtuple("_FakeState", ["diagnostics", "step_size"])
 
 
-class _ChainEnd:
-    """Terminates the cooperative ``super()`` hook chain with no-ops."""
+class _ChainEnd(AdapterRunner):
+    """Terminates the cooperative ``super()`` hook chain with no-ops; runs the mixin's adapter
+    in-chain (the step size is an Adapter, ``mimcs.samplers.adapters``)."""
 
     def _init_hooks(self, **kwargs):
         pass
 
     def _postprocess_hooks(self, state):
+        return state
+
+    def _finalize_hooks(self, state):
         return state
 
 

@@ -91,11 +91,15 @@ to either mode):
   and the centring is inert; early on it removes the transient downhill offset that would
   otherwise inflate the mass and over-damp motion toward the mode.
 
-Each block's SGD state (mass parameters, mean-gradient, clip threshold, clip-threshold statistics)
-lives on the Python object; only the mass parameters cross into the JAX state. Adaptation runs
-during warmup only. A block's clip-threshold trajectory is recorded for inspection as its median,
-minimum and maximum over the block's coordinates per iteration (see :meth:`warmup_log_clip`); the
-full per-coordinate history is opt-in (``score_mass_keep_clip_history``).
+Each block's SGD state (mass parameters, mean-gradient, clip threshold, EMA) is the state of an
+:class:`~mimcs.samplers.adapters.Adapter` (``_ScoreMassAdapter``: pure JAX, kept beside the sampler
+state, runnable inside the kernel's compiled program, in the run's own precision); only the mass
+parameters cross into the JAX state. Adaptation runs during warmup only. A block's clip-threshold
+trajectory is recorded per iteration as its median, minimum and maximum over the block's
+coordinates (see :meth:`warmup_log_clip`); the full per-coordinate history is opt-in
+(``score_mass_keep_clip_history``). :class:`_ScoreBlock`, the NumPy form of the same step, stays for
+:class:`~mimcs.adaptation.ShapedMetricAdaptation`'s dense shape (the frozen legacy mixin is the
+port's replay reference, ``tests/_legacy_adaptation.py``).
 
 Smoothing of the mass estimate is **optional and off by default**, as for every mass adaptation
 except the learned metrics (``mass_ema`` / ``mass_ema_warmup``, :mod:`mimcs.adaptation._ema`): the
@@ -107,15 +111,16 @@ It is not needed for the targets in our repertoire and slows the mass's learning
 from __future__ import annotations
 
 import numpy as np
+import jax
 import jax.numpy as jnp
+from jax.scipy.linalg import solve_triangular as _solve_triangular_j
 from scipy.linalg import solve_triangular
 
-from .._host import gather_host, host_array, total_score
 from .._logging import get_logger
-from ..samplers.base import Phase
+from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import LogEMA, ema_options
-from ._geometric import MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker
+from ._geometric import MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker, window_init, window_step
 
 log = get_logger(__name__)
 
@@ -356,6 +361,263 @@ class _ScoreBlock:
         return jnp.asarray(1.0 / avg)                                              # M^{-1}
 
 
+# --- the adapter: the same step as _ScoreBlock, in JAX ------------------------------------------- #
+
+def _lower_factor_j(A):
+    """:func:`_lower_factor` in JAX."""
+    R = jnp.linalg.qr(A.T, mode="r")
+    return (jnp.sign(jnp.diag(R))[:, None] * R).T
+
+
+def _inverse_factor_j(K):
+    """:func:`_inverse_factor` in JAX: ``chol(M^{-1})`` by a QR of ``K^{-1}``."""
+    eye = jnp.eye(K.shape[0], dtype=K.dtype)
+    return _lower_factor_j(_solve_triangular_j(K, eye, lower=True).T)
+
+
+def _to_log_j(param, dense: bool):
+    """:func:`mimcs.adaptation._ema._to_log` in JAX (log, or log-Cholesky for a dense factor)."""
+    if dense:
+        return jnp.tril(param, -1) + jnp.diag(jnp.log(jnp.diag(param)))
+    return jnp.log(param)
+
+
+def _from_log_j(logparam, dense: bool):
+    if dense:
+        return jnp.tril(logparam, -1) + jnp.diag(jnp.exp(jnp.diag(logparam)))
+    return jnp.exp(logparam)
+
+
+class _ScoreMassAdapter(Adapter):
+    """Every diagonal/dense block's KL-SGD (or geometric) mass step: :class:`_ScoreBlock`'s
+    arithmetic, operation for operation, as pure functions of a state pytree.
+
+    ``blocks``: ``(kinetic id, mode, d, lr constant, kinetic)`` per block; the kinetic is only used
+    for its ``_gather`` (a static slicing)."""
+
+    name = "score_mass"
+
+    def __init__(self, blocks, *, n0, kappa, clip_frac, center_grad, ema, ema_warmup, target,
+                 spread, lag, dense_step, keep_clip_history):
+        self.blocks = blocks
+        self.n0, self.kappa, self.clip_frac = n0, kappa, clip_frac
+        self.center_grad, self.ema, self.ema_warmup = center_grad, ema, ema_warmup
+        self.geometric, self.spread, self.k = target == "geometric", spread, lag
+        self.c = SPREAD_CONSTANT[spread]
+        self.dense_step, self.keep_clip_history = dense_step, keep_clip_history
+
+    # --- state ---
+
+    def init(self, state):
+        a = {"count": jnp.zeros((), jnp.int32), "blocks": {}}
+        if self.geometric and self.spread == "difference":
+            a["window"] = window_init(state.coordinate.shape[0], self.k, state.coordinate.dtype)
+        for kid, mode, d, _, _ in self.blocks:
+            b = {"mean_grad": jnp.zeros(d, float), "mean_spread": jnp.zeros(d, float)}
+            if mode == "dense":
+                b.update(K=jnp.eye(d, dtype=float), S=jnp.eye(d, dtype=float),
+                         K_logdiag=jnp.zeros(d, float), log_clip=jnp.zeros((), float))
+            else:
+                b.update(log_mass=jnp.zeros(d, float), log_clip=jnp.zeros(d, float))
+            if self.ema:
+                b["ema"] = jnp.zeros((d, d) if mode == "dense" else (d,), float)
+                b["ema_set"] = jnp.zeros((), bool)
+            a["blocks"][kid] = b
+        return a
+
+    # --- one iteration ---
+
+    def step(self, a, state, info):
+        if not self.blocks:
+            return a, state, {}
+        a = dict(a)
+        spread = None
+        if self.geometric:
+            spread = self._spread(a, info)
+        count = a["count"] + 1
+        lr = (count + self.n0) ** (-self.kappa)
+        total = sum(state.potential_grads.values())               # total potential gradient
+        new, blocks, rec = {}, {}, {}
+        for kid, mode, d, c, kin in self.blocks:
+            score = kin._gather(total)
+            u = None if spread is None else kin._gather(spread)
+            b, written, capped, stats, lc = self._block(mode, a["blocks"][kid], score, u, lr, c)
+            blocks[kid], new[kid] = b, written
+            rec[f"{kid}/clip"] = stats
+            if capped is not None:
+                rec[f"{kid}/capped"] = capped
+            if self.keep_clip_history:
+                rec[f"{kid}/clip_history"] = lc
+        a.update(count=count, blocks=blocks)
+        return a, state._replace(ham_params={**state.ham_params, **new}), rec
+
+    def _spread(self, a, info):
+        """This step's spread vector over the whole coordinate (``SpreadTracker.observe``),
+        advancing the window held in ``a`` in place."""
+        src = info.raw
+        if self.spread == "marginal":
+            return src.coordinate
+        start, end = getattr(src, "start", None), getattr(src, "end", None)
+        replaced = getattr(src, "replaced", False)
+        if start is None or end is None:
+            if info.pre is None:
+                raise RuntimeError(
+                    "geometric mass target: no move to read. A plain sampler hands the adapter "
+                    "the kernel's input (StepInfo.pre); a rung host must pass state.start and "
+                    "state.end")
+            start, end = info.pre.coordinate, src.coordinate
+        a["window"], u, _ = window_step(a["window"], start, end, replaced, self.k)
+        return u
+
+    def _clip(self, log_clip, gnorm, lr):
+        """``_ScoreBlock._clip_scale``: the scale, the new threshold and its (median, min, max)."""
+        thr = jnp.exp(log_clip)
+        scale = jnp.minimum(1.0, thr / (gnorm + 1e-12))
+        exceeded = (gnorm > thr).astype(thr.dtype)
+        log_clip = log_clip + lr * (exceeded - self.clip_frac)
+        if jnp.ndim(log_clip):
+            stats = jnp.stack([jnp.median(log_clip), jnp.min(log_clip), jnp.max(log_clip)])
+        else:
+            stats = jnp.stack([log_clip] * 3)
+        return scale, log_clip, stats
+
+    def _block(self, mode, b, score, spread, lr, c):
+        """``_ScoreBlock.update``: ``(block state, written mass param, capped, clip stats,
+        log_clip)``."""
+        b = dict(b)
+        centred = score - b["mean_grad"] if self.center_grad else score
+        u = None
+        if self.geometric:
+            centre = self.center_grad or self.spread == "marginal"
+            u = spread - b["mean_spread"] if centre else spread
+            if centre:
+                b["mean_spread"] = b["mean_spread"] + lr * (spread - b["mean_spread"])
+        mass_lr = c * lr
+        if mode == "dense":
+            if u is not None or self.dense_step == "multiplicative":
+                written, capped, stats = self._dense_multiplicative(b, centred, u, mass_lr, lr)
+            else:
+                written, stats = self._dense_cholesky(b, centred, mass_lr, lr)
+                capped = None
+        else:
+            written, capped, stats = self._diagonal(b, centred, u, mass_lr, lr)
+        if self.center_grad:
+            b["mean_grad"] = b["mean_grad"] + lr * (score - b["mean_grad"])
+        if self.ema:
+            x = _to_log_j(b["K"] if mode == "dense" else jnp.exp(b["log_mass"]), mode == "dense")
+            b["ema"] = jnp.where(b["ema_set"], b["ema"] + lr * (x - b["ema"]), x)
+            b["ema_set"] = jnp.ones((), bool)
+            if self.ema_warmup:
+                written = self._frozen(mode, b["ema"])
+        return b, written, capped, stats, b["log_clip"]
+
+    def _diagonal(self, b, centred, u, lr, clip_lr):
+        M = jnp.exp(b["log_mass"])
+        # dL/dtheta, theta = log M: the log det's "1", or the geometric spread term M u^2 / c.
+        barrier = 1.0 if u is None else M * u ** 2 / self.c
+        grad = 0.5 * (barrier - centred ** 2 / M)
+        scale, b["log_clip"], stats = self._clip(b["log_clip"], jnp.abs(grad), clip_lr)
+        step = lr * scale * grad
+        capped = None
+        if u is not None:                                        # trust region (_geometric)
+            capped = jnp.any(jnp.abs(step) > MAX_LOG_STEP)
+            step = jnp.clip(step, -MAX_LOG_STEP, MAX_LOG_STEP)
+        b["log_mass"] = b["log_mass"] - step
+        return jnp.exp(-b["log_mass"]), capped, stats
+
+    def _dense_cholesky(self, b, centred, lr, clip_lr):
+        K = b["K"]
+        w = _solve_triangular_j(K, centred, lower=True)          # w = K^{-1} s
+        a_ = _solve_triangular_j(K.T, w, lower=False)            # a = K^{-T} w = M^{-1} s
+        outer = jnp.outer(a_, w)
+        g_off = -jnp.tril(outer, -1)
+        g_ell = 1.0 - jnp.diag(K) * jnp.diag(outer)
+        gnorm = jnp.sqrt(jnp.sum(g_off ** 2) + jnp.sum(g_ell ** 2))
+        scale, b["log_clip"], stats = self._clip(b["log_clip"], gnorm, clip_lr)
+        b["K_logdiag"] = b["K_logdiag"] - lr * scale * g_ell
+        K = jnp.tril(K, -1) - lr * scale * g_off
+        K = K + jnp.diag(jnp.exp(b["K_logdiag"]))               # its diagonal was 0
+        b["K"] = K
+        return _inverse_factor_j(K), stats
+
+    def _dense_multiplicative(self, b, centred, u, lr, clip_lr):
+        S = b["S"]
+        d = S.shape[0]
+        w = jnp.linalg.solve(S, centred)
+        alpha = 1.0 if u is None else 0.0
+        v = jnp.zeros(d, S.dtype) if u is None else S.T @ u / np.sqrt(self.c)
+        if d <= 2:
+            lam, E = jnp.linalg.eigh(jnp.outer(v, v) - jnp.outer(w, w))
+        else:
+            B, _ = jnp.linalg.qr(jnp.stack([w, v], axis=1) if u is not None else w[:, None])
+            bv, bw = B.T @ v, B.T @ w
+            lam, U = jnp.linalg.eigh(jnp.outer(bv, bv) - jnp.outer(bw, bw))
+            E = B @ U
+        n_lam = lam.shape[0]
+        norm2 = jnp.sum((alpha + lam) ** 2) + alpha ** 2 * (d - n_lam)
+        scale, b["log_clip"], stats = self._clip(b["log_clip"], 0.5 * jnp.sqrt(norm2), clip_lr)
+        t = 0.25 * lr * scale
+        mu_max = jnp.max(jnp.abs(alpha + lam))
+        if d > n_lam:
+            mu_max = jnp.maximum(mu_max, abs(alpha))
+        capped = 2.0 * t * mu_max > MAX_LOG_STEP
+        t = jnp.where(capped, MAX_LOG_STEP / (2.0 * mu_max), t)
+        SE = S @ E
+        S = jnp.exp(-t * alpha) * (S + (SE * (jnp.exp(-t * lam) - 1.0)) @ E.T)
+        b["S"] = S
+        b["K"] = _lower_factor_j(S)
+        return _inverse_factor_j(b["K"]), capped, stats
+
+    def _frozen(self, mode, avg):
+        """``_ScoreBlock.frozen``: the kinetic's parameter from the EMA."""
+        if mode == "dense":
+            return _inverse_factor_j(_from_log_j(avg, True))
+        return 1.0 / _from_log_j(avg, False)
+
+    def finalize(self, a, state):
+        if not self.ema or not self.blocks:
+            return state
+        hp = dict(state.ham_params)
+        for kid, mode, _, _, _ in self.blocks:
+            b = a["blocks"][kid]
+            hp[kid] = jnp.where(b["ema_set"], self._frozen(mode, b["ema"]), hp[kid])
+        return state._replace(ham_params=hp)
+
+
+class _BlockView:
+    """A read-only host view of one block's adapter state, under the legacy :class:`_ScoreBlock`'s
+    attribute names (``log_mass``, ``K``, ``S``, ``mean_grad``, ``mean_spread``, ``log_clip``,
+    ``log_clip_stats``, ``log_clip_history``, ``capped``, ``ema``)."""
+
+    class _EMA:
+        def __init__(self, avg, is_set, dense):
+            self._avg, self._set, self._dense = avg, bool(is_set), dense
+
+        def value(self):
+            if not self._set:
+                return None
+            if self._dense:
+                out = np.tril(self._avg, -1).copy()
+                out[np.diag_indices_from(out)] = np.exp(np.diag(self._avg))
+                return out
+            return np.exp(self._avg)
+
+    def __init__(self, mode, b, rec, kid):
+        self.mode = mode
+        for k in ("log_mass", "K", "S", "K_logdiag", "mean_grad", "mean_spread", "log_clip"):
+            if k in b:
+                setattr(self, k, np.asarray(b[k]))
+        stats = rec.get(f"{kid}/clip")
+        self.log_clip_stats = [] if stats is None else [tuple(map(float, r)) for r in stats]
+        hist = rec.get(f"{kid}/clip_history")
+        self.log_clip_history = None if hist is None else list(hist)
+        capped = rec.get(f"{kid}/capped")
+        self.capped = [] if capped is None else [int(i) + 1 for i in np.flatnonzero(capped)]
+        self.ema = (self._EMA(np.asarray(b["ema"]), b["ema_set"], mode == "dense")
+                    if "ema" in b else None)
+
+
+@adapter_mixin(lambda owner: owner._make_score_mass_adapter())
 class ScoreMassAdaptation:
     """Mixin: SGD-adapt each diagonal/dense block's mass to its score covariance (KL), or under
     ``mass_target="geometric"`` to its geometric mean with the moves' spread."""
@@ -368,19 +630,20 @@ class ScoreMassAdaptation:
         # Constant multiplier c on the mass SGD learning rate c*(n0+n)^-kappa. Default 1; may be
         # a float or the string "1/d" (resolved per block to 1/dim).
         self._sm_lr_const = kwargs.get("score_mass_lr_const", 1.0)
-        # Mass smoothing (an EMA of the raw iterate) is OPTIONAL and OFF BY DEFAULT, as for every (non-learned)
-        # mass adaptation (mimcs.adaptation._ema): `mass_ema` freezes the EMA for sampling, and
-        # `mass_ema_warmup` also lets it drive warmup (and implies `mass_ema`).
+        # Mass smoothing (an EMA of the raw iterate) is OPTIONAL and OFF BY DEFAULT, as for every
+        # (non-learned) mass adaptation (mimcs.adaptation._ema): `mass_ema` freezes the EMA for
+        # sampling, and `mass_ema_warmup` also lets it drive warmup (and implies `mass_ema`).
         self._sm_ema, self._sm_ema_warmup = ema_options(kwargs)
         # The fitted target: the score covariance, or its geometric mean with a spread
-        # (``mass_target="geometric"``, the module docstring and :mod:`._geometric`).
-        # The spread's options and window (the kernel's start coordinates; :mod:`._geometric`).
+        # (``mass_target="geometric"``, the module docstring and :mod:`._geometric`). The tracker
+        # only parses and validates the options here; the window itself is adapter state.
         self._sm_track = SpreadTracker(kwargs)
         self._sm_target, self._sm_spread = self._sm_track.target, self._sm_track.spread
         self._sm_dense_step = kwargs.get("score_mass_dense_step", "cholesky")
+        if self._sm_dense_step not in ("cholesky", "multiplicative"):
+            raise ValueError(f"score_mass_dense_step={self._sm_dense_step!r}; expected "
+                             f"'cholesky' or 'multiplicative'")
         self._sm_keep_clip = bool(kwargs.get("score_mass_keep_clip_history", False))
-        self._sm_count = 0
-        self._sm_blocks: dict | None = None    # {kinetic id: _ScoreBlock}
         super()._init_hooks(**kwargs)
 
     def _target_label(self):
@@ -392,6 +655,40 @@ class ScoreMassAdaptation:
         every block carries a learned metric, adapted by :class:`MetricAdaptation` instead)."""
         return [k for k in self.kinetics if k.mass_mode in ("diagonal", "dense")]
 
+    def _make_score_mass_adapter(self) -> _ScoreMassAdapter:
+        blocks = []
+        n = self.model.coord_dim
+        for k in self._score_kinetics():
+            d = int(k._gather(jnp.zeros(n)).shape[0])
+            c = self._sm_lr_const
+            c = 1.0 / d if isinstance(c, str) and c == "1/d" else float(c)
+            blocks.append((k.id, k.mass_mode, d, c, k))
+            log.debug("%s-mass adaptation on block %r: %s mass over %d coordinate(s), lr constant "
+                      "%.3g, centring %s, smoothing %s", self._target_label(), k.id, k.mass_mode,
+                      d, c, "on" if self._sm_center_grad else "off",
+                      "on" if self._sm_ema else "off")
+        return _ScoreMassAdapter(
+            blocks, n0=self._sm_n0, kappa=self._sm_kappa, clip_frac=self._sm_clip_frac,
+            center_grad=self._sm_center_grad, ema=self._sm_ema, ema_warmup=self._sm_ema_warmup,
+            target=self._sm_target, spread=self._sm_spread, lag=self._sm_track.k,
+            dense_step=self._sm_dense_step, keep_clip_history=self._sm_keep_clip)
+
+    @property
+    def _sm_count(self) -> int:
+        a = self.adaptation_state("score_mass")
+        return 0 if a is None else int(a["count"])
+
+    @property
+    def _sm_blocks(self) -> dict | None:
+        """``{kinetic id: block view}`` on the host (``None`` before the first warmup iteration):
+        the adapter state and records under the legacy ``_ScoreBlock``'s attribute names."""
+        a = self.adaptation_state("score_mass")
+        if a is None or not a["blocks"]:
+            return None
+        rec = self.adaptation_records("score_mass")
+        modes = {k.id: k.mass_mode for k in self._score_kinetics()}
+        return {kid: _BlockView(modes[kid], b, rec, kid) for kid, b in a["blocks"].items()}
+
     def warmup_log_clip(self, block_id=None, stat: str = "median") -> np.ndarray:
         """A block's clip-threshold trajectory (the sole / first block if ``block_id`` is None).
 
@@ -400,83 +697,22 @@ class ScoreMassAdaptation:
         ``"median"`` (default), ``"min"`` or ``"max"`` at each iteration, so a caller that just
         wants "is it converging" (the diagnostic plot, the tests) gets a single 1-D trajectory, and
         the spread across coordinates is there too. A dense block's single threshold is all three.
-        The raw per-coordinate history is kept only with ``score_mass_keep_clip_history=True``, on
-        the block object (``self._sm_blocks[block_id].log_clip_history``).
+        The raw per-coordinate history is kept only with ``score_mass_keep_clip_history=True``
+        (``self._sm_blocks[block_id].log_clip_history``).
         """
         col = {"median": 0, "min": 1, "max": 2}.get(stat)
         if col is None:
             raise ValueError(f"stat={stat!r}; expected 'median', 'min' or 'max'")
-        blocks = self._sm_blocks or {}
         if block_id is None:
-            block_id = next(iter(blocks), None)
-        stats = blocks[block_id].log_clip_stats if block_id in blocks else []
-        return np.asarray([row[col] for row in stats], dtype=float)
+            ks = self._score_kinetics()
+            block_id = ks[0].id if ks else None
+        stats = self.adaptation_records("score_mass").get(f"{block_id}/clip")
+        return (np.asarray(stats[:, col], dtype=float) if stats is not None
+                else np.asarray([], dtype=float))
 
-    def _preprocess_hooks(self, state):
-        state = super()._preprocess_hooks(state)
-        self._sm_track.capture(state)
-        return state
-
-    def _host_prefetch(self, state) -> list:
-        """What this hook will read on the host this iteration (``mimcs._host``)."""
-        out = super()._host_prefetch(state)
-        if self._phase is Phase.WARMUP and self._score_kinetics():
-            out.append(total_score(self, state))
-            if self._sm_track.active:
-                out += [state.coordinate, self._sm_track.pre]
-        return out
-
-    def _postprocess_hooks(self, state):
-        # The spread is read off the kernel's own output, before any other mixin's hook can
-        # re-express the coordinate (e.g. a chart re-centring).
-        spread = None
-        if self._sm_track.active and self._phase is Phase.WARMUP:
-            spread = self._sm_track.observe(state, host=lambda x: host_array(self, x)).u
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-
-        kinetics = self._score_kinetics()
-        if not kinetics:            # every block is a learned metric -> nothing for this mixin
-            return state
-        if self._sm_blocks is None:
-            self._sm_blocks = {}
-        self._sm_count += 1
-        total_grad = host_array(self, total_score(self, state))     # one copy for every block
-        new = {}
-        for k in kinetics:
-            score = np.asarray(gather_host(k, total_grad), dtype=float)
-            if k.id not in self._sm_blocks:
-                c = self._sm_lr_const
-                c = 1.0 / score.shape[0] if isinstance(c, str) and c == "1/d" else float(c)
-                self._sm_blocks[k.id] = _ScoreBlock(
-                    k.mass_mode, score.shape[0], self._sm_n0, self._sm_kappa,
-                    self._sm_clip_frac, self._sm_center_grad, self._sm_ema,
-                    mass_lr_const=c, target=self._sm_target, spread=self._sm_spread,
-                    dense_step=self._sm_dense_step, keep_clip_history=self._sm_keep_clip)
-                log.debug("%s-mass adaptation started on block %r: %s mass over %d "
-                          "coordinate(s), lr constant %.3g, centring %s, smoothing %s",
-                          self._target_label(), k.id, k.mass_mode, score.shape[0], c,
-                          "on" if self._sm_center_grad else "off",
-                          "on" if self._sm_ema else "off")
-            b = self._sm_blocks[k.id]
-            u = None if spread is None else np.asarray(k._gather(spread), dtype=float)
-            raw = b.update(score, self._sm_count, u)                  # advance the raw iterate
-            # warmup uses the raw iterate, unless mass_ema_warmup: then the EMA drives it.
-            new[k.id] = jnp.asarray(b.frozen()) if self._sm_ema_warmup else raw
-        return state._replace(ham_params={**state.ham_params, **new})
-
-    def _finalize_hooks(self, state):
-        """Freeze each block's EMA mass for sampling, under ``mass_ema`` (see :mod:`._ema`)."""
-        state = super()._finalize_hooks(state)
-        if self._sm_blocks:
-            frozen = {kid: jnp.asarray(b.frozen())
-                      for kid, b in self._sm_blocks.items() if b.frozen() is not None}
-            if frozen:
-                state = state._replace(ham_params={**state.ham_params, **frozen})
-                log.debug("froze the smoothed score mass of block(s) %s after %d update(s)",
-                          sorted(frozen), self._sm_count)
-            else:
-                log.debug("score mass frozen at its last raw iterate (%d update(s); smoothing "
-                          "is off)", self._sm_count)
-        return state
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
+        if self._sm_count:
+            log.debug("score mass after %d update(s); %s", self._sm_count,
+                      "its EMA is frozen for sampling" if self._sm_ema
+                      else "sampling uses the last raw iterate (smoothing is off)")

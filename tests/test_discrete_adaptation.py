@@ -29,6 +29,7 @@ from mimcs.hmc import NUTS
 from mimcs.model import EuclideanParameter, IntegerParameter, Model
 from mimcs.samplers import (SystematicScanMetropolisWithinGibbs, StaticContinuous, make_sampler_class)
 from mimcs.samplers.base import Phase
+from mimcs.samplers.adapters import AdapterRunner
 
 UNIFORM = make_sampler_class(SystematicScanMetropolisWithinGibbs, StaticContinuous)
 LEARNED = make_sampler_class(DiscreteMarginalAdaptation, SystematicScanMetropolisWithinGibbs,
@@ -257,13 +258,16 @@ def test_the_mixin_is_inert_and_stream_neutral_on_a_continuous_model():
 # 4. the estimator, and its guards                                             #
 # --------------------------------------------------------------------------- #
 
-class _ChainEnd:
-    """Terminates the cooperative hook chain with no-ops."""
+class _ChainEnd(AdapterRunner):
+    """Terminates the cooperative hook chain with no-ops; runs the mixin's adapter in-chain."""
 
     def _init_hooks(self, **kwargs):
         pass
 
     def _postprocess_hooks(self, state):
+        return state
+
+    def _finalize_hooks(self, state):
         return state
 
     def _warmup_end_hooks(self, completed, stopped):

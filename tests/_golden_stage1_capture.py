@@ -1,11 +1,14 @@
-"""Capture golden end-to-end runs from the CURRENT code, for the Stage 1 bit-identity guard.
+"""Capture golden end-to-end runs from the CURRENT code, the loop's bit-identity guard.
 
-Run on ``dev`` *before* the Stage 1 loop changes of the GPU warmup plan (host snapshot, pipelined
-sampling store, preallocated termination history, PT stacked transfers, ``compile()``), and never
-again: the resulting ``tests/data/golden_stage1.npz`` is what lets ``tests/test_loop_golden.py``
-assert that every one of those changes left the chain --- draws, labels, scores, derived quantities,
-every per-transition diagnostic, the adapted parameters along the way and at the end, the
-termination checks --- exactly as it was.
+First run on ``dev`` *before* the Stage 1 loop changes of the GPU warmup plan (host snapshot,
+pipelined sampling store, preallocated termination history, PT stacked transfers, ``compile()``):
+the resulting ``tests/data/golden_stage1.npz`` is what lets ``tests/test_loop_golden.py`` assert that
+a change left the chain --- draws, labels, scores, derived quantities, every per-transition
+diagnostic, the adapted parameters along the way and at the end, the termination checks ---
+exactly as it was. Rerun only where the chain changes *legitimately*, saying so in the commit:
+each adapter port of Stage 2 point 3 (its arithmetic moves from NumPy float64 to XLA in the run's
+own precision) regenerated it, its correctness being the replay oracle's job
+(``tests/test_port_replay.py``).
 
     python tests/_golden_stage1_capture.py
 
