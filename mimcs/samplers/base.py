@@ -125,6 +125,7 @@ class BaseSampler:
         # Run bookkeeping (Python side; never inside JIT).
         self._phase = Phase.WARMUP
         self._iteration = 0
+        self._warmup_seen = 0               # warmup iterations, over every warmup() call
         self._samples: list = []
         self._discrete_samples: list = []    # per-sample discrete block (only if the model has one)
         self._gradients: list = []           # per-sample total score (if save_gradients)
@@ -264,6 +265,26 @@ class BaseSampler:
         """
         return False
 
+    def _next_boundary(self, seen: int) -> int | None:
+        """The smallest warmup-iteration count above ``seen`` at which :meth:`should_stop` may
+        change its answer, or ``None`` if it never will. Cooperative; terminal: never.
+
+        A mixin that overrides :meth:`should_stop` declares here where its answer can flip (a
+        termination mixin: its check iterations), combining with ``super()`` by ``min``. The loop
+        holds it to that (:meth:`warmup` raises on a flip anywhere else), so a driver may run the
+        iterations between two boundaries without asking (``docs/design/02``). A class that
+        overrides ``should_stop`` without this hook is taken to flip at any iteration.
+        ``seen`` counts warmup iterations over every :meth:`warmup` call (``_warmup_seen``).
+        """
+        return None
+
+    def _boundary_after(self, seen: int) -> int | None:
+        """:meth:`_next_boundary`, or ``seen + 1`` when some class overrides ``should_stop``
+        without declaring its boundaries."""
+        if _undeclared_stop(type(self)):
+            return seen + 1
+        return self._next_boundary(seen)
+
     def _warmup_budget(self) -> int:
         """The iteration cap for a ``warmup()`` called without ``n``. Terminal: there is none."""
         raise RuntimeError(
@@ -291,6 +312,8 @@ class BaseSampler:
         and saved scores are retained only during SAMPLING.
         """
         self._iteration += 1
+        if self._phase is Phase.WARMUP:
+            self._warmup_seen += 1
         cache = self._host_cache
         cache.clear()
         # One host snapshot of what the loop and its hooks read (mimcs._host): every copy started
@@ -448,10 +471,20 @@ class BaseSampler:
         n = self._warmup_budget() if n is None else int(n)
         log.debug("warmup starting, up to %d iteration(s)", n)
         completed, stopped = 0, False
+        before = self.should_stop() if n > 0 else False
         for _ in range(n):
+            boundary = self._boundary_after(self._warmup_seen)
             self.step()
             completed += 1
-            if self.should_stop():
+            now = self.should_stop()
+            if now != before and boundary != self._warmup_seen:
+                raise RuntimeError(
+                    f"should_stop() changed its answer at warmup iteration {self._warmup_seen}, "
+                    f"which no mixin declared as a boundary (the next declared one was "
+                    f"{boundary}): a mixin overriding should_stop() must say where it can flip, "
+                    f"through _next_boundary()")
+            before = now
+            if now:
                 stopped = True
                 break
         self._warmup_end_hooks(completed, stopped)
@@ -669,6 +702,20 @@ class BaseSampler:
                      if self._save_generated else None),
             collapse=collapse)
         return self._summary
+
+
+def _undeclared_stop(cls) -> bool:
+    """Does some class in ``cls``'s MRO override ``should_stop`` without also declaring
+    ``_next_boundary``? (Then every iteration counts as a boundary.)"""
+    hit = _UNDECLARED.get(cls)
+    if hit is None:
+        hit = any("should_stop" in vars(c) and "_next_boundary" not in vars(c)
+                  for c in cls.__mro__ if c is not BaseSampler)
+        _UNDECLARED[cls] = hit
+    return hit
+
+
+_UNDECLARED: dict = {}
 
 
 def make_sampler_class(*bases, name: str | None = None) -> type:
