@@ -1,0 +1,201 @@
+"""The Adapter protocol and its shim (mimcs.samplers.adapters; docs/design/02).
+
+No in-tree mixin is ported yet, so these run toy adapters: a Robbins--Monro step size written as
+an Adapter, a recorder, and a per-rung recorder under parallel tempering. What is pinned is the
+machinery --- state beside the sampler state, records, finalize, the one-time signature check, the
+order of work against legacy hooks --- not any adaptation's statistics.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from mimcs.adaptation import Adapter, StepInfo, adapter_mixin
+from mimcs.hmc import NUTS
+from mimcs.model import EuclideanParameter, Model
+from mimcs.samplers import make_sampler_class
+from mimcs.testing import nuts
+
+
+def _gauss(d=3):
+    return Model([EuclideanParameter("x", (d,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
+
+
+# --- toy adapters ------------------------------------------------------------------------------ #
+
+class _RM(Adapter):
+    """Robbins--Monro on the acceptance probability, with a running mean of log step that
+    finalize freezes in --- every part of the protocol in a dozen lines."""
+
+    name = "toy_rm"
+
+    def __init__(self, target=0.8):
+        self.target = target
+
+    def init(self, state):
+        return {"n": jnp.zeros((), jnp.int32), "mean_log": jnp.zeros_like(state.step_size)}
+
+    def step(self, a, state, info):
+        n = a["n"] + 1
+        accept = info.raw.diagnostics["accept_prob"]
+        gain = (n + 5.0) ** -0.6
+        log_step = jnp.log(state.step_size) + gain * (accept - self.target)
+        mean_log = a["mean_log"] + (log_step - a["mean_log"]) / n
+        state = state._replace(step_size=jnp.exp(log_step))
+        return {"n": n, "mean_log": mean_log}, state, {"accept": accept, "step": state.step_size}
+
+    def finalize(self, a, state):
+        return state._replace(step_size=jnp.exp(a["mean_log"]))
+
+
+@adapter_mixin(lambda owner: _RM())
+class ToyStepSize:
+    pass
+
+
+class _Recorder(Adapter):
+    """Adapts nothing; records the kernel's input and raw output coordinates."""
+
+    name = "recorder"
+
+    def init(self, state):
+        return {}
+
+    def step(self, a, state, info):
+        pre = info.pre.coordinate if info.pre is not None else jnp.full_like(state.coordinate,
+                                                                              jnp.nan)
+        return a, state, {"pre": pre, "raw": info.raw.coordinate}
+
+
+@adapter_mixin(lambda owner: _Recorder())
+class Recorder:
+    pass
+
+
+def _toy_sampler(*mixins, seed=0, **kw):
+    cls = make_sampler_class(*mixins, NUTS)
+    m = _gauss()
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.3, **kw)
+
+
+# --- state, records, finalize -------------------------------------------------------------------- #
+
+def test_adapter_state_lives_beside_the_state_and_records_cover_warmup_only():
+    s = _toy_sampler(ToyStepSize)
+    assert [a.name for a in s._adapters()] == ["toy_rm"]
+    assert s.adaptation_state("toy_rm") is None            # created at the first warmup iteration
+    s.warmup(30)
+    a = s.adaptation_state("toy_rm")
+    assert int(a["n"]) == 30
+    rec = s.adaptation_records("toy_rm")
+    assert rec["accept"].shape == (30,) and rec["step"].shape == (30,)
+    d = s.diagnostics("warmup")
+    assert np.array_equal(rec["accept"], d["accept_prob"])     # read off the raw output
+    assert np.array_equal(rec["step"], s.warmup_step_sizes())   # = the post-adaptation step
+    s.sample(10)
+    assert s.adaptation_records("toy_rm")["step"].shape == (30,)   # nothing in sampling
+
+
+def test_finalize_runs_at_every_warmup_to_sampling_transition():
+    s = _toy_sampler(ToyStepSize)
+    s.warmup(40)
+    raw_last = float(s.state.step_size)
+    s.sample(5)
+    frozen = float(np.exp(s.adaptation_state("toy_rm")["mean_log"]))
+    assert float(s.state.step_size) == pytest.approx(frozen, rel=1e-6)
+    assert frozen != pytest.approx(raw_last, rel=1e-6)          # control: finalize did something
+    s.warmup(20)                                                 # adapts again from the frozen step
+    assert int(s.adaptation_state("toy_rm")["n"]) == 60
+    s.sample(5)
+    frozen2 = float(np.exp(s.adaptation_state("toy_rm")["mean_log"]))
+    assert float(s.state.step_size) == pytest.approx(frozen2, rel=1e-6) and frozen2 != frozen
+
+
+def test_step_info_is_the_kernels_input_and_raw_output():
+    s = _toy_sampler(Recorder, ToyStepSize)
+    s.warmup(15)
+    r = s.adaptation_records("recorder")
+    assert r["pre"].shape == (15, 3)
+    assert np.array_equal(r["pre"][1:], r["raw"][:-1])     # each kernel starts where the last ended
+    assert not np.array_equal(r["pre"], r["raw"])
+
+
+# --- the guards ----------------------------------------------------------------------------------- #
+
+class _Drifts(_RM):
+    name = "drifts"
+
+    def init(self, state):
+        return {"n": jnp.zeros((), jnp.int32), "mean_log": jnp.zeros(())}
+
+    def step(self, a, state, info):
+        a, state, rec = super().step(a, state, info)
+        return {"n": a["n"].astype(jnp.float32), "mean_log": a["mean_log"]}, state, rec
+
+
+@adapter_mixin(lambda owner: _Drifts())
+class DriftingAdapter:
+    pass
+
+
+def test_an_adapter_state_that_changes_signature_is_refused():
+    s = _toy_sampler(DriftingAdapter)
+    with pytest.raises(ValueError, match="adaptation state"):
+        s.warmup(3)
+
+
+def test_adapter_names_must_be_unique():
+    @adapter_mixin(lambda owner: _RM())
+    class Again:
+        pass
+    s = _toy_sampler(Again, ToyStepSize)
+    with pytest.raises(ValueError, match="toy_rm"):
+        s._adapters()
+
+
+def test_the_decorator_refuses_a_mixin_that_writes_its_own_postprocess_hook():
+    with pytest.raises(TypeError, match="_postprocess_hooks"):
+        @adapter_mixin(lambda owner: _RM())
+        class Both:
+            def _postprocess_hooks(self, state):
+                return super()._postprocess_hooks(state)
+
+
+def test_no_factory_sampler_has_an_adapter_yet():
+    """The canary for Stage 2 point 2: nothing in-tree is ported, so every chain is legacy (and
+    the loop golden is bitwise). Each port in point 3 updates this list."""
+    from mimcs.factory import analyze
+    from mimcs.testing import correlated_gaussian
+    s = analyze(correlated_gaussian().model).build(seed=0)
+    assert s._adapters() == []
+
+
+# --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #
+
+class _RungRecorder(Adapter):
+    name = "rung"
+
+    def init(self, state):
+        return {"n": jnp.zeros((), jnp.int32)}
+
+    def step(self, a, state, info):
+        return {"n": a["n"] + 1}, state, {"beta": info.raw.beta}
+
+
+@adapter_mixin(lambda owner: _RungRecorder())
+class RungRecorder:
+    pass
+
+
+def test_a_per_rung_adapter_runs_on_every_pt_host():
+    from mimcs.adaptation import RobbinsMonroStepSize
+    from mimcs.pt import parallel_tempering
+    s = parallel_tempering(_gauss(), n_temperatures=3, seed=1, adapt_ladder=False,
+                           adapt_mixins=(RungRecorder,), extra_mixins=(RobbinsMonroStepSize,))
+    s.warmup(12)
+    s.sample(4)
+    betas = np.asarray(s.betas)
+    for k, host in enumerate(s._adapt_hosts):
+        assert int(host.adaptation_state("rung")["n"]) == 12
+        assert np.allclose(host.adaptation_records("rung")["beta"], betas[k])

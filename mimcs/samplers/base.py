@@ -26,8 +26,8 @@ concrete sampler class is assembled from a base algorithm class and zero or more
 
 from __future__ import annotations
 
-import enum
 import time
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -36,15 +36,18 @@ import numpy as np
 from .._host import HostCache
 from .._logging import fmt, get_logger
 from ..rng import RNGBuffer, make_rng_draw_class, zero_draw
+from ._phase import Phase
+from .adapters import AdapterRunner
 
 log = get_logger(__name__)
 
 
-class Phase(enum.Enum):
-    """Coarse run phase. WARMUP adapts and discards; SAMPLING freezes and saves."""
+class _StepCtx(NamedTuple):
+    """One iteration, as the loop saw it: the kernel's input and raw output (what an adapter's
+    :class:`~mimcs.samplers.adapters.StepInfo` reports)."""
 
-    WARMUP = "warmup"
-    SAMPLING = "sampling"
+    pre: Any
+    raw: Any
 
 
 #: Format a logged quantity for a message. Re-exported under the old private name because these
@@ -70,7 +73,7 @@ def _resolve_init_fixed(model, init_position, init_fixed) -> frozenset:
     return frozenset(names)
 
 
-class BaseSampler:
+class BaseSampler(AdapterRunner):
     """Base class for all samplers: owns the loop, RNG buffer, and phase.
 
     Concrete algorithm classes (e.g. :class:`RandomWalkMH`) implement
@@ -138,6 +141,12 @@ class BaseSampler:
         self._pipeline = False              # inside sample(): commit records one step late
         self._pending = None                # the record awaiting its commit (sample() only)
         self._diag_phase: list = []          # True where the transition was in the SAMPLING phase
+        # Adapters (mimcs.samplers.adapters): their state beside the sampler state, this
+        # iteration's view for them, and their records awaiting the record commit.
+        self._astate: dict = {}
+        self._step_ctx = None
+        self._chain_entry = None
+        self._adapter_pending: dict = {}
         # Save the (already-computed) total score of each retained sample, so a later factory
         # call need not recompute it. On by default: the memory is usually cheaper than the
         # recompute, and gradient-free algorithms simply have nothing to save.
@@ -322,7 +331,11 @@ class BaseSampler:
         # dispatched instead of leaving it to overlap the previous record's commit.
         if not self._pipeline:
             cache.prefetch(self._host_prefetch(state))
-        state = self._postprocess_hooks(state)
+        self._chain_entry = state            # the chain's raw input (StepInfo.raw)
+        try:
+            state = self._postprocess_hooks(state)
+        finally:
+            self._chain_entry = self._step_ctx = None
         record = self._collect_record(state)
         if self._pipeline:
             # Committed by the next step(), once the next kernel is on the device (see sample()).
@@ -360,13 +373,16 @@ class BaseSampler:
                     out["score"] = score
             if self._save_generated:
                 out["generated"] = self._generated_jit(*self._generated_inputs(state))
-        return rec, out, self._phase is Phase.SAMPLING
+        adapt, self._adapter_pending = self._adapter_pending, {}
+        return rec, out, self._phase is Phase.SAMPLING, adapt
 
     def _commit_record(self, record) -> None:
         """Append one transition's record to the store: one prefetch, then the owned copies."""
-        rec, out, sampling = record
+        rec, out, sampling, adapt = record
         cache = self._host_cache
-        cache.prefetch([*rec.values(), *jax.tree.leaves(out)])
+        cache.prefetch([*rec.values(), *jax.tree.leaves(out), *jax.tree.leaves(adapt)])
+        for name, (r, rows) in adapt.items():
+            self._store_adapter_records(name, {k: cache.get(v) for k, v in r.items()}, rows)
         for k, v in rec.items():
             self._diag.setdefault(k, []).append(cache.get(v))
         self._diag_phase.append(sampling)
@@ -397,10 +413,15 @@ class BaseSampler:
         discrete = state.discrete if self.summary_model.discrete_dim else None
         return state.sample, discrete, key
 
+    def _stash_adapter_records(self, name: str, rec: dict, rows: int = 1) -> None:
+        """Adapter records ride with the iteration's record: copied in its one prefetch."""
+        self._adapter_pending[name] = (rec, rows)
+
     def step(self):
         """Advance the chain by one iteration."""
-        self.state = self.preprocess(self.state)
+        pre = self.state = self.preprocess(self.state)
         self.state = self._kernel_jit(self.state)
+        self._step_ctx = _StepCtx(pre, self.state)
         # Inside sample(), the previous transition's record is copied to the host only now, while
         # this kernel runs on the device (nothing the kernel reads depends on it).
         self._flush_pending()
