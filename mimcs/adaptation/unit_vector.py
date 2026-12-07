@@ -68,6 +68,11 @@ Changing a chart relabels the coordinate of a fixed physical point, so on each u
 recomputes the coordinate from the (unchanged) sample and refreshes the cached potential
 values/gradients there. Adaptation runs during warmup only. HMC-family only (it uses
 ``state_at_coordinate``), as centering is.
+
+The estimators (pole, log-scale, step count) are the state of an
+:class:`~mimcs.samplers.adapters.Adapter` (pure JAX, kept beside the sampler state, runnable inside
+the kernel's compiled program): the relabel and the potential reseed run in-graph, under a
+``lax.cond`` that skips them until ``unit_vector_min_samples`` draws are in, as before.
 """
 
 from __future__ import annotations
@@ -77,8 +82,8 @@ import jax.numpy as jnp
 
 from .._logging import get_logger
 from ..model import UnitVectorParameter, SphereChart
-from ..samplers.base import Phase
-from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
+from ..samplers.adapters import Adapter, adapter_mixin
+from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 
 log = get_logger(__name__)
 
@@ -132,6 +137,58 @@ def _householder_for(pole):
     return jnp.where(norm > 1e-6, v / safe, e_1)
 
 
+class _UnitVectorAdapter(Adapter):
+    """Every adaptive unit vector's pole (a geodesic Robbins--Monro step toward the draw's
+    antipode) and log-scale (a stochastic quantile), then --- past the burn-in --- the relabel of
+    the coordinate under the new charts and the potentials reseeded there."""
+
+    name = "unit_vector"
+
+    def __init__(self, owner, params, target_frac, min_samples, n0, kappa):
+        self.owner, self.params = owner, params
+        self.target_frac, self.min_samples, self.n0, self.kappa = (target_frac, min_samples,
+                                                                   n0, kappa)
+
+    def init(self, state):
+        return {"count": jnp.zeros((), jnp.int32),
+                "pole": {str(i): p.pole(p.init_hyperparams()) for i, p, _, _ in self.params},
+                "log_scale": {str(i): jnp.zeros(p.batch_shape, float)
+                              for i, p, _, _ in self.params}}
+
+    def step(self, a, state, info):
+        if not self.params:
+            return a, state, {}
+        count = a["count"] + 1
+        gain = (count + self.n0) ** (-self.kappa)
+        hyper = list(state.chart_hyperparams)
+        poles, scales = dict(a["pole"]), dict(a["log_scale"])
+        for i, p, (a_lo, a_hi), _ in self.params:
+            x = jnp.reshape(state.sample[a_lo:a_hi], p.ambient_shape)
+            # Riemannian SGD on F(p) = 0.5 E[d(p, -x)^2]: Exp_p(gain * Log_p(-x)).
+            pole = _geodesic_step(poles[str(i)], -x, gain)
+            poles[str(i)] = pole
+            # The quantile is read under the chart the estimator currently believes in.
+            chart = SphereChart(householder=_householder_for(pole),
+                                log_scale=scales[str(i)])
+            u = jnp.reshape(p.to_coordinate(x, chart), p.batch_shape + (p.d - 1,))
+            inside = (jnp.sum(u * u, axis=-1) < 1.0).astype(u.dtype)
+            scales[str(i)] = scales[str(i)] + gain * (inside - self.target_frac)
+            hyper[i] = SphereChart(householder=chart.householder, log_scale=scales[str(i)])
+
+        def relabel(state):
+            # Hold the sample fixed and re-derive its coordinate under the new charts.
+            coord = state.coordinate
+            for i, p, (a_lo, a_hi), (c_lo, c_hi) in self.params:
+                coord = coord.at[c_lo:c_hi].set(p.to_coordinate(state.sample[a_lo:a_hi], hyper[i]))
+            new = self.owner.state_at_coordinate(state, coord, sample=state.sample,
+                                                 hyperparams=tuple(hyper))
+            return jax.tree.map(lambda n, o: jnp.asarray(n, jnp.result_type(o)), new, state)
+
+        state = jax.lax.cond(count > self.min_samples, relabel, lambda s: s, state)
+        return {"count": count, "pole": poles, "log_scale": scales}, state, {}
+
+
+@adapter_mixin(lambda owner: owner._make_unit_vector_adapter())
 class UnitVectorCenteringAdaptation:
     """Mixin: fit each adaptive unit vector's stereographic chart (pole + scale) to the chain."""
 
@@ -149,64 +206,36 @@ class UnitVectorCenteringAdaptation:
             (i, p, (int(aoffs[i]), int(aoffs[i + 1])), (int(coffs[i]), int(coffs[i + 1])))
             for i, p in enumerate(self.model.parameters)
             if isinstance(p, UnitVectorParameter) and p.adaptive]
-        # Estimator state, on the Python object (as every other mixin keeps it): the pole and the
-        # log-scale. Both are *published* into state.chart_hyperparams only once there are enough
-        # draws to be worth recharting.
-        self._uv_pole = {i: p.pole(p.init_hyperparams()) for i, p, _, _ in self._uv_params}
-        self._uv_log_scale = {i: jnp.zeros(p.batch_shape, float)
-                              for i, p, _, _ in self._uv_params}
-        self._uv_count = 0
         super()._init_hooks(**kwargs)
         log.debug("UnitVectorCenteringAdaptation: fitting the chart of %d adaptive unit "
                   "vector(s) %s (target inside-fraction %.2f, recharting from iteration %d)",
                   len(self._uv_params), [p.name for _, p, _, _ in self._uv_params],
                   self._uv_target_frac, self._uv_min_samples + 1)
 
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP or not self._uv_params:
-            return state
+    def _make_unit_vector_adapter(self) -> _UnitVectorAdapter:
+        return _UnitVectorAdapter(self, self._uv_params, self._uv_target_frac,
+                                  self._uv_min_samples, self._uv_n0, self._uv_kappa)
 
-        self._uv_count += 1
-        gain = rm_gain(self._uv_count, self._uv_n0, self._uv_kappa)
-        new_hyperparams = list(state.chart_hyperparams)
+    @property
+    def _uv_pole(self) -> dict:
+        """The pole estimate per adaptive unit vector ``{param index: (batch, d)}``, on the host
+        (the chart's initial pole before the first warmup iteration)."""
+        a = self.adaptation_state("unit_vector")
+        if a is None:
+            return {i: p.pole(p.init_hyperparams()) for i, p, _, _ in self._uv_params}
+        return {int(k): v for k, v in a["pole"].items()}
 
-        for i, p, (a_lo, a_hi), _ in self._uv_params:
-            x = jnp.reshape(state.sample[a_lo:a_hi], p.ambient_shape)
+    @property
+    def _uv_log_scale(self) -> dict:
+        a = self.adaptation_state("unit_vector")
+        if a is None:
+            return {i: jnp.zeros(p.batch_shape, float) for i, p, _, _ in self._uv_params}
+        return {int(k): v for k, v in a["log_scale"].items()}
 
-            # The quantile is read under the chart the estimator currently believes in, which
-            # is what keeps the two estimators consistent before the first chart is published.
-            # (Once published this is exactly `state.coordinate`'s slice.)
-            chart = SphereChart(householder=_householder_for(self._uv_pole_step(i, gain, x)),
-                                log_scale=self._uv_log_scale[i])
-            u = jnp.reshape(p.to_coordinate(x, chart), p.batch_shape + (p.d - 1,))
-            inside = (jnp.sum(u * u, axis=-1) < 1.0).astype(float)
-            self._uv_log_scale[i] = (
-                self._uv_log_scale[i] + gain * (inside - self._uv_target_frac))
-            new_hyperparams[i] = SphereChart(householder=chart.householder,
-                                             log_scale=self._uv_log_scale[i])
-
-        if self._uv_count <= self._uv_min_samples:
-            return state
-
-        # Relabel: hold the sample fixed and re-derive its coordinate under the new charts.
-        new_coordinate = state.coordinate
-        for i, p, (a_lo, a_hi), (c_lo, c_hi) in self._uv_params:
-            new_coordinate = new_coordinate.at[c_lo:c_hi].set(
-                p.to_coordinate(state.sample[a_lo:a_hi], new_hyperparams[i]))
-        return self.state_at_coordinate(
-            state, new_coordinate, sample=state.sample,
-            hyperparams=tuple(new_hyperparams))
-
-    def _uv_pole_step(self, i, gain, x):
-        """One Robbins--Monro step of the pole along the geodesic toward ``-x``; returns the pole.
-
-        Riemannian SGD on ``F(p) = 0.5 E[d(p, -x)^2]``, whose gradient is ``-Log_p(-x)``: the
-        step is ``Exp_p(gain * Log_p(-x))``. Vectorized over an array of unit vectors, each with
-        its own pole and its own draw.
-        """
-        self._uv_pole[i] = _geodesic_step(self._uv_pole[i], -x, gain)
-        return self._uv_pole[i]
+    @property
+    def _uv_count(self) -> int:
+        a = self.adaptation_state("unit_vector")
+        return 0 if a is None else int(a["count"])
 
     def unit_vector_chart(self, name: str):
         """The fitted ``(pole, plane_offset)`` of parameter ``name`` --- for diagnostics/tests."""

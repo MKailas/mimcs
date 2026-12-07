@@ -556,3 +556,59 @@ def test_jax_trackers_reproduce_the_numpy_trackers(kind, aux, x64):
     got = run(0.1)
     assert max(got.values()) <= 1e-10, got
     assert run(0.11)["lam"] > 1e-6
+
+
+# --- round 2: unit-vector centering ------------------------------------------------------------- #
+
+def _uv_case(mixin, problem, seed=1, **kw):
+    """`nuts(unit_vector_center=True)` with `mixin` as the centering (the testing builder imports
+    it from mimcs.adaptation at call time). fuse_adapters=False keeps the loop on _kernel_jit."""
+    import mimcs.adaptation as A
+    from mimcs.testing import nuts
+    saved = A.UnitVectorCenteringAdaptation
+    A.UnitVectorCenteringAdaptation = mixin
+    try:
+        return nuts(unit_vector_center=True, fuse_adapters=False,
+                    unit_vector_min_samples=20, **kw)(problem.model, seed)
+    finally:
+        A.UnitVectorCenteringAdaptation = saved
+
+
+def _uv_extract(s, st):
+    out = {"coordinate": st.coordinate, "log_prob": st.log_prob,
+           "grads": np.concatenate([np.ravel(g) for g in st.potential_grads.values()]),
+           "hyper": [np.asarray(x) for x in jax.tree.leaves(st.chart_hyperparams)]}
+    for i, _, _, _ in s._uv_params:
+        out[f"pole{i}"] = s._uv_pole[i]
+        out[f"scale{i}"] = s._uv_log_scale[i]
+    return out
+
+
+def _uv_pairs(stream, out, idx):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        p = {"coordinate": (st.coordinate, o["coordinate"]), "log_prob": (st.log_prob, o["log_prob"]),
+             "grads": (np.concatenate([np.ravel(g) for g in st.potential_grads.values()]), o["grads"]),
+             "hyper": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.chart_hyperparams)]),
+                       np.concatenate([np.ravel(x) for x in o["hyper"]]))}
+        for i in idx:
+            p[f"pole{i}"] = (a["pole"][str(i)], o[f"pole{i}"])
+            p[f"scale{i}"] = (a["log_scale"][str(i)], o[f"scale{i}"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("which", ["vmf", "array"])
+def test_unit_vector_port_replays_the_legacy_adaptation(which, x64):
+    from mimcs.adaptation import UnitVectorCenteringAdaptation as Ported
+    from mimcs.testing import unit_vector_array, von_mises_fisher
+    problem = von_mises_fisher(kappa=5.0) if which == "vmf" else unit_vector_array()
+    ref = _uv_case(legacy.UnitVectorCenteringAdaptation, problem)
+    idx = [i for i, _, _, _ in ref._uv_params]
+    stream = capture(ref, 200, _uv_extract)
+    ad = _ported_adapter(_uv_case(Ported, problem), Ported)
+    got = worst(_uv_pairs(stream, replay(ad, stream), idx))
+    assert max(got.values()) <= 1e-10, got
+    ad.target_frac += 0.05
+    control = worst(_uv_pairs(stream, replay(ad, stream), idx))
+    assert control["hyper"] > 1e-6 and control["coordinate"] > 1e-6, control
