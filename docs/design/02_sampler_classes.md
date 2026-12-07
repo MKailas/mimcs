@@ -82,7 +82,58 @@ transition — where an averaged mass is frozen), and `_initialize_hooks` (once,
 `sampler.initialize()`, before warmup). Termination mixins additionally vote through
 `should_stop()`.
 
-Mixins store their adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._step_size_accum`, `self._cov_estimate`). This state is not part of the JAX state NamedTuple and is never JIT-compiled.
+A *legacy* mixin (every in-tree mixin today) stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._step_size_accum`, `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state.
+
+### Adapters: adaptation as pure JAX, and the legacy shim
+
+On a GPU, every host read a legacy hook makes idles the device, and on the bci LGCP that cost is
+most of warmup's overhead (`tests/experiments/writeups/gpu_warmup_adaptation_proposal.md`; fused
+into the kernel's program, the same adaptation costs ≤ 0.3 ms per iteration). The way out is to
+port adaptations, one mixin at a time, to pure JAX the loop can compile with the kernel
+(`mimcs/samplers/adapters.py`):
+
+```python
+class Adapter:                       # static config captured at construction
+    name: str                        # key of its state in owner._astate
+    def init(self, state) -> a                              # first warmup iteration
+    def step(self, a, state, info) -> (a, state, records)   # pure; info = StepInfo(pre, raw)
+    def finalize(self, a, state) -> state                   # warmup -> sampling
+
+@adapter_mixin(lambda owner: MyAdapter(...))
+class MyAdaptation:                  # keeps _init_hooks, should_stop, reporting, accessors
+    ...
+```
+
+- **State beside the state.** `owner._astate[name]` is created by `init` at the first warmup
+  iteration (where a legacy mixin allocated on its first call) and kept across `warmup()` calls.
+  Its signature, and the sampler state's, must not change: checked once with `jax.eval_shape`.
+- **`StepInfo`** carries the kernel's input (`pre`, what `SpreadTracker.capture` keeps) and its raw
+  output (`raw`, what a legacy hook reads before `super()`), so there is no separate observe pass.
+- **Records.** `step` returns a dict of per-iteration arrays; the loop copies them with the
+  iteration's record (one prefetch) into a row store, read with `adaptation_records(name)`
+  (warmup only). Feature rows for a termination criterion are simply a record.
+- **The decorator writes the mixin's `_adapters`, `_postprocess_hooks` and `_finalize_hooks`**
+  (each `super()` first) and marks them; it refuses a class that writes one of them itself.
+
+**Order.** Postprocess work runs deepest-first, because every hook calls `super()` first, and the
+order carries real dependencies: centering re-charts the score a mass then reads; under PT the
+rung hosts run before the ladder's reseed. So an adapter runs in one of two ways, both exact:
+
+- **Fused**, when no legacy `_postprocess_hooks` lies below its class in the MRO: its work precedes
+  every legacy hook's anyway, so it runs inside one compiled program with the kernel. One program
+  serves both phases (a traced `adapting` flag), and `compile()` compiles it. The loop enters the
+  postprocess chain with the kernel's **raw** output — so legacy pre-`super()` reads see it — and
+  `BaseSampler`'s terminal, the deepest work position, substitutes the program's adapted state.
+  A hook that changed the state before `super()` would lose that work, so the terminal raises.
+- **In-chain** otherwise: one cached jit of `step`, called at its own class's place in the chain,
+  after the legacy work below it. This is the shim that keeps mixed samplers exact during the
+  migration and keeps third-party legacy mixins working. `fuse_adapters=False` runs every adapter
+  in-chain (debugging; an oracle for the fused path). A PT rung host runs adapters in-chain.
+
+With no adapter the loop is exactly the legacy one (`_kernel_jit`, the same calls in the same
+order), and `tests/test_loop_golden.py` pins it bitwise. Measured on CPU: fused and in-chain runs
+are bitwise equal, and so is the kernel inside the program against `_kernel_jit` alone
+(`tests/test_adapters.py`).
 
 ### The mixins that exist
 
@@ -291,6 +342,13 @@ Two phases, not three: thinning is the caller's business, and every adaptation g
 `self._phase is Phase.WARMUP`.
 
 The warmup→sampling transition is driven by the cooperative `should_stop()` chain, which `warmup()` consults once per iteration (terminal answer: no, so `warmup(n)` without a termination mixin runs exactly `n` iterations). A termination mixin overrides it with a convergence criterion computed from the draws' *features* — see `10_warmup_termination.md`, which also explains why the adapted parameters are deliberately not consulted.
+
+**Boundaries.** A mixin that overrides `should_stop()` declares, through the cooperative
+`_next_boundary(seen)`, the warmup-iteration counts at which its answer can change (termination:
+its checks); `seen` is `_warmup_seen`, the warmup iterations over every `warmup()` call. `warmup()`
+raises if the answer flips anywhere else, and a class that overrides `should_stop()` without
+declaring is read as "every iteration". The contract is what lets a driver run the iterations
+between two boundaries without asking — Stage 3's windows.
 
 ## Diagnostics
 

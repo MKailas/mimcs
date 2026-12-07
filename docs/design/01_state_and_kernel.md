@@ -85,6 +85,8 @@ Adaptation-related quantities (running mean/variance estimates, Robbins--Monro a
 
 > **Decision rationale.** Putting adaptation state inside the JAX state would require either (a) carrying it through JIT as large arrays or (b) using `jax.experimental.io_callback`. Both complicate the kernel. Since adaptation decisions are inherently Python-level (they may consult sample history, change hyperparameters, trigger chart switches), keeping them in Python is the cleaner split.
 
+> **Being revised (2026-12).** That holds for the *legacy* mixins, every in-tree one today. On a GPU its cost is the host round trip between kernel launches, which on the bci LGCP is most of warmup's overhead; fused into the kernel's program, the same adaptation costs ≤ 0.3 ms per iteration. Mixins are therefore being ported to `Adapter`s: pure functions over an adaptation-state pytree kept **beside** the state, not in it — so this NamedTuple, the kernel contract and the NUTS ⇄ SimpleNUTS oracle stay as they are. Python-level decisions (termination checks, `should_stop`, reporting) stay in Python. See doc 02, "Adapters"; this section is rewritten when the migration ends.
+
 ## The JIT Kernel Contract
 
 The kernel is a **pure function** with signature:

@@ -432,6 +432,12 @@ to the criterion or the mixin's `max_warmup`". With no termination mixin `should
 false, so `warmup(n)` runs exactly `n` iterations and consumes the identical RNG stream — the
 change is inert unless opted into.
 
+`should_stop()` can change only inside a check, so the mixins declare their check schedule through
+`_next_boundary(seen)` (the next count `>= min_warmup` that is a multiple of `check_every`, counted
+on `_term_seen` and translated to the loop's `_warmup_seen`); `warmup()` raises if a flip happens
+anywhere else (doc 02, "Phase Management"). A future windowed loop runs whole stretches between
+boundaries without consulting `should_stop()`, and ends warmup at exactly the same iteration.
+
 The mixin buffers `state.sample` and converts to features in batches at each check (one vmapped
 call per check, not a JAX dispatch per iteration). Features are what it retains: `n × p × 4` bytes,
 with `feature_thin` for models where that matters. Warmup draws are not otherwise stored anywhere.
