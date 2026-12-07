@@ -1,14 +1,16 @@
-"""The sampler loop, end to end, against golden runs captured before the Stage 1 changes.
+"""The sampler loop, end to end, against golden runs.
 
-``tests/_golden_stage1_capture.py`` wrote ``tests/data/golden_stage1.npz`` on the unmodified code
-(dev at v0.1.23), before the loop-level changes of the GPU warmup plan's Stage 1: the host snapshot,
-the pipelined sampling store, the preallocated termination history, the PT stacked transfers. All
-of those move data, not arithmetic, so every array must come back *bitwise* equal: the draws,
+``tests/_golden_stage1_capture.py`` first wrote ``tests/data/golden_stage1.npz`` on the unmodified
+code (dev at v0.1.23), before the loop-level changes of the GPU warmup plan's Stage 1: the host
+snapshot, the pipelined sampling store, the preallocated termination history, the PT stacked
+transfers. All of those move data, not arithmetic, so every array must come back *bitwise* equal:
+the draws,
 labels, scores, derived quantities, every per-transition diagnostic, the adapted parameters every
 25 iterations and at the end (dtype and weak type included), and the termination checks.
 
-A legitimate change to the chain (a new default, a different update rule) breaks this test by
-design; regenerate the golden on the new code, and say so in the commit.
+A legitimate change to the chain (a new default, a different update rule, an adapter port of
+Stage 2 point 3) breaks this test by design; regenerate the golden on the new code, and say so in
+the commit.
 """
 import pathlib
 

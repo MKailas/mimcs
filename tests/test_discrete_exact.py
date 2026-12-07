@@ -478,6 +478,9 @@ def test_a_metropolis_only_model_is_bit_for_bit_unchanged(name):
 
     ``binary`` is Gibbs-only and holds under any JAX; ``loop`` and ``scan`` run NUTS and are skipped
     off :data:`GOLDEN_JAX`. Even there a different CPU (vector width) could in principle move them.
+    ``loop`` and ``scan`` were regenerated when the step size became an Adapter (GPU warmup plan,
+    Stage 2 point 3: their warmup's step-size arithmetic moved to float32 XLA); ``binary`` has no
+    continuous adaptation and is the original capture.
     """
     import pathlib
     if name != "binary" and jax.__version__ != GOLDEN_JAX:

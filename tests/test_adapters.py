@@ -162,13 +162,16 @@ def test_the_decorator_refuses_a_mixin_that_writes_its_own_postprocess_hook():
                 return super()._postprocess_hooks(state)
 
 
-def test_no_factory_sampler_has_an_adapter_yet():
-    """The canary for Stage 2 point 2: nothing in-tree is ported, so every chain is legacy (and
-    the loop golden is bitwise). Each port in point 3 updates this list."""
+def test_factory_samplers_run_the_ported_mixins_as_adapters():
+    """The running record of Stage 2 point 3: which in-tree mixins are ported, and how the
+    factory's default sampler runs them. Each port updates this test. The step size sits above the
+    (still legacy) score mass, so it runs in-chain, exactly after it."""
+    from mimcs.adaptation import RobbinsMonroStepSize
     from mimcs.factory import analyze
     from mimcs.testing import correlated_gaussian
     s = analyze(correlated_gaussian().model).build(seed=0)
-    assert s._adapters() == []
+    assert [a.name for a in s._adapters()] == ["step_size"]
+    assert s._adapter_mode(RobbinsMonroStepSize) == "in_chain"
 
 
 # --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #
