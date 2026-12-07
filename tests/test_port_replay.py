@@ -711,3 +711,113 @@ def test_lowrank_port_on_pt_hosts_replays_every_rung(x64):
         ad = ported._adapt_hosts[k]._adapter_of(Ported)
         got = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
         assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- round 2: shaped metric --------------------------------------------------------------------- #
+
+def _shaped_case(mixin, expr, shape, algo=None, seed=1, pt=False):
+    import mimcs.factory.build as B
+    from mimcs.factory import analyze
+    from mimcs.testing import neal_funnel_blocks
+    saved = B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS
+    B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = mixin, saved[1] + (mixin,)
+    try:
+        spec = analyze(neal_funnel_blocks(dim=5, scale=3.0).model, blocks=[["v"], ["x"]])
+        for b in spec.blocks:
+            if b.names == ["x"]:
+                b.kind, b.params = "learned_metric", {"metric": expr, "shape": shape}
+        spec.terminate = None
+        spec.algo_kwargs = {**spec.algo_kwargs, "fuse_adapters": False,
+                            "shaped_min_samples": 20, "shaped_block": 15, **(algo or {})}
+        if pt:
+            spec.base = "pt_nuts"
+            spec.tempering_params = {"n_temperatures": 3, "beta_min": 0.5}
+        return spec.build(seed=seed)
+    finally:
+        B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = saved
+
+
+def _shape_matrix(shape):
+    """The shape A, sign-free: K K^T (dense) or W diag(gamma) W^T (low-rank)."""
+    if isinstance(shape, (tuple, list)):
+        W, g = (np.asarray(x, np.float64) for x in shape)
+        return W @ np.diag(g) @ W.T
+    K = np.asarray(shape, np.float64)
+    return K @ K.T
+
+
+def _flat(tree):
+    return np.concatenate([np.ravel(np.asarray(x, np.float64)) for x in jax.tree.leaves(tree)])
+
+
+def _shaped_extract(s, st):
+    kid = "x"
+    out = {"diag": _flat(st.ham_params[kid]["diag"]), "A": _shape_matrix(st.ham_params[kid]["shape"]),
+           "raw": _flat(s._shp_diag[kid]), "log_clip": np.array(s._shp_clips[kid].log_clip),
+           "shared_clip": np.array(s._shp_clips[kid].shared_clip),
+           "counts": np.array([s._shp_nonfinite.get(kid, 0), s._shp_capped.get(kid, 0)], float)}
+    if kid in s._shp_ema:
+        out["ema"] = _flat(s._shp_ema[kid])
+    return out
+
+
+def _shaped_pairs(stream, out):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"]["x"]
+        p = {"diag": (_flat(st.ham_params["x"]["diag"]), o["diag"]),
+             "A": (_shape_matrix(st.ham_params["x"]["shape"]), o["A"]),
+             "raw": (_flat(b["params"]), o["raw"]), "log_clip": (b["log_clip"], o["log_clip"]),
+             "shared_clip": (b["shared_clip"], o["shared_clip"]),
+             "counts": (np.array([b["nonfinite"], b["capped"]], float), o["counts"])}
+        if "ema" in o:
+            p["ema"] = (_flat(b["ema"]), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+def _shaped_exprs():
+    from mimcs.hmc.metric_expr import Exp
+    return {"funnel": Exp("v"), "shared": Exp("v", shared_weights=(0,)) + Exp(shared_bias=(0,))}
+
+
+SHAPED_CASES = {
+    "dense": ("funnel", "dense", {}),
+    "dense_geometric": ("funnel", "dense", {"mass_target": "geometric"}),
+    "lowrank_held_basis": ("funnel", ("lowrank", 2), {}),
+    "lowrank_sanger": ("funnel", ("lowrank", 2), {"shaped_tracker": "sanger"}),
+    "lowrank_geometric": ("funnel", ("lowrank", 2), {"mass_target": "geometric"}),
+    "dense_shared_leaves": ("shared", "dense", {}),
+    "centred": ("funnel", ("lowrank", 2), {"metric_center_grad": True}),
+    "ema_warmup": ("funnel", "dense", {"mass_ema_warmup": True}),
+}
+
+
+@pytest.mark.parametrize("case", list(SHAPED_CASES))
+def test_shaped_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import ShapedMetricAdaptation as Ported
+    ek, shape, algo = SHAPED_CASES[case]
+    expr = _shaped_exprs()[ek]
+    stream = capture(_shaped_case(legacy.ShapedMetricAdaptation, expr, shape, algo), 250,
+                     _shaped_extract)
+    assert not np.allclose(stream.out[-1]["A"], np.eye(4)) or shape != "dense", "A never moved"
+    ad = _ported_adapter(_shaped_case(Ported, expr, shape, algo), Ported)
+    got = worst(_shaped_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_shaped_pairs(stream, replay(ad, stream)))
+    assert control["raw"] > 1e-6, control
+
+
+def test_shaped_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import ShapedMetricAdaptation as Ported
+    expr = _shaped_exprs()["funnel"]
+    ref = _shaped_case(legacy.ShapedMetricAdaptation, expr, ("lowrank", 2),
+                       {"mass_target": "geometric"}, pt=True)
+    streams = capture_hosts(ref, 100, _shaped_extract)
+    ported = _shaped_case(Ported, expr, ("lowrank", 2), {"mass_target": "geometric"}, pt=True)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_shaped_pairs(stream, replay(ad, stream)))
+        assert max(got.values()) <= 1e-10, (k, got)
