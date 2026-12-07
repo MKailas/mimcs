@@ -17,10 +17,11 @@
   (learned metric + score mass + line-search step size) fuse all of theirs. Under float32 the
   adaptation now runs in float32 (it was float64 NumPy). Replayed open loop against the frozen
   legacy mixins: x64 agreement 1e-16..1e-14 per iteration on every option, float32 within 1.3e-6 of
-  the float64 reference on benign targets. Chains move by those ulps: goldens regenerated; one
-  seed re-pinned; the PT learned-metric funnel test restated on its divergence contrast, with a
-  frozen-step health check (2/20 float32 runs froze, 0/20 legacy). Kesten acceleration now works
-  with a per-rung step size. `fuse_adapters=False` runs every adapter in-chain.
+  the float64 reference on benign targets. Chains move by those ulps: goldens regenerated; two
+  seeds re-pinned; the PT learned-metric funnel test restated on its divergence contrast with a
+  frozen-step health check, and the Anderson-vs-Picard test on 8 seeds (each measured over 8-24
+  seeds in both arms). Kesten acceleration now works with a per-rung step size.
+  `fuse_adapters=False` runs every adapter in-chain.
 
 ## v0.1.24
 
