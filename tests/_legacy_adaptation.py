@@ -2,7 +2,7 @@
 
 Verbatim copies of the classes as they stood at dev ``1a59beb``, before GPU-plan Stage 2 point 3
 ported them to :class:`~mimcs.samplers.adapters.Adapter` s (``tests/_replay.py``). Only the imports
-below are new. Do not edit the class bodies: their value is that they are the old code. The
+are new: those below, and two relative imports inside methods made absolute. Do not edit the class bodies: their value is that they are the old code. The
 building blocks they call (``_ScoreBlock``, ``_PerUnitClip``, ``_make_kl_step``, ``SpreadTracker``,
 ...) stay in the library, where the still-legacy shaped metric and low-rank mass use them.
 """
@@ -22,7 +22,7 @@ from mimcs.adaptation._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from mimcs.adaptation._ema import ema_options, tree_ema
 from mimcs.adaptation._geometric import MAX_LOG_STEP, SpreadTracker
 from mimcs.adaptation.discrete_marginal import WIDE_SUPPORT
-from mimcs.adaptation.discrete_random_walk import _REPORT_EMA
+from mimcs.adaptation.discrete_random_walk import DEFAULT_TARGET_ACCEPT, _REPORT_EMA
 from mimcs.adaptation.metric import (_PerUnitClip, _make_geometric_step, _make_kl_step,
                                      _make_log_change, _trust_region)
 from mimcs.adaptation.score_mass import _ScoreBlock
@@ -181,7 +181,7 @@ class DiscreteMarginalAdaptation:
         mixin was all-or-nothing, which is why ``discrete_proposal_rule`` used to let the **widest**
         parameter decide for the whole model.
         """
-        from ..samplers.discrete_updates import build_discrete_updaters
+        from mimcs.samplers.discrete_updates import build_discrete_updaters
         owned = {u.name for u in build_discrete_updaters(self.model, self._dm_methods)
                  if u.uses_proposal_table}
         # Two values (or one): the proposal is the flip whatever the table, so there is nothing
@@ -359,7 +359,7 @@ class DiscreteRandomWalkAdaptation:
     def _rw_owned(self) -> list:
         """The random-walk updaters, derived from ``(model, methods)`` exactly as the sweep does."""
         if self._rw_walks is None:
-            from ..samplers.discrete_updates import build_discrete_updaters
+            from mimcs.samplers.discrete_updates import build_discrete_updaters
             self._rw_walks = [u for u in build_discrete_updaters(self.model, self._rw_methods)
                               if u.records_accept]
         return self._rw_walks

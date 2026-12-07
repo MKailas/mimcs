@@ -32,8 +32,9 @@ is a convex combination of two points on the simplex, so it **stays on the simpl
 renormalization and no clipping, and it starts at uniform --- which is the unadapted proposal
 exactly.
 
-The running estimate lives on the Python object; only the regularized table is written into the
-JAX state, keyed per parameter (``state.discrete_proposal_params``).
+The running estimate is the state of an :class:`~mimcs.samplers.adapters.Adapter` (pure JAX, kept
+beside the sampler state, runnable inside the kernel's compiled program); only the regularized
+table is written into the JAX state, keyed per parameter (``state.discrete_proposal_params``).
 """
 
 from __future__ import annotations
@@ -43,8 +44,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from .._logging import get_logger
-from ..samplers.base import Phase
-from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
+from ..samplers.adapters import Adapter, adapter_mixin
+from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 
 log = get_logger(__name__)
 
@@ -54,6 +55,47 @@ log = get_logger(__name__)
 WIDE_SUPPORT = 64
 
 
+class _MarginalAdapter(Adapter):
+    """``p_hat <- p_hat + gain_n (onehot(z) - p_hat)`` per owned parameter, and from iteration
+    ``min_samples + 1`` the regularized table ``(1 - lambda) p_hat + lambda / n_i`` merged into
+    ``discrete_proposal_params``. ``blocks`` is empty when the mixin owns nothing (then a no-op)."""
+
+    name = "discrete_marginal"
+
+    def __init__(self, blocks, lanes: int, lane_dim: int, lam: float, min_samples: int,
+                 n0: float, kappa: float):
+        self.blocks, self.lanes, self.lane_dim = blocks, lanes, lane_dim
+        self.lam, self.min_samples, self.n0, self.kappa = lam, min_samples, n0, kappa
+
+    def init(self, state):
+        return {"count": jnp.zeros((), jnp.int32),
+                "hat": {name: jnp.full((self.lanes, stop - start, ni), 1.0 / ni, float)
+                        for name, start, stop, lo, ni in self.blocks}}
+
+    def step(self, a, state, info):
+        if not self.blocks:
+            return a, state, {}
+        count = a["count"] + 1
+        gain = (count + self.n0) ** (-self.kappa)
+        # `(L, n)`: one lane untempered, one per rung under tempering. `discrete_block` gives the
+        # slice within a *lane*, so the column slice is the same at every temperature.
+        z = state.discrete.reshape(self.lanes, self.lane_dim)
+        hat, tables = {}, {}
+        for name, start, stop, lo, ni in self.blocks:
+            onehot = jax.nn.one_hot(z[:, start:stop] - lo, ni, dtype=float)     # (L, size, ni)
+            h = a["hat"][name] + gain * (onehot - a["hat"][name])
+            hat[name] = h
+            tables[name] = (1.0 - self.lam) * h + self.lam / ni
+        params = state.discrete_proposal_params
+        write = count > self.min_samples
+        # Merged, not replaced: dict-valued state fields are shared by convention, so another
+        # mixin adapting a different parameter's proposal must not be clobbered.
+        merged = {**params, **{name: jnp.where(write, tables[name], params[name])
+                               for name in tables}}
+        return {"count": count, "hat": hat}, state._replace(discrete_proposal_params=merged), {}
+
+
+@adapter_mixin(lambda owner: owner._make_marginal_adapter())
 class DiscreteMarginalAdaptation:
     """Mixin: adapt the discrete proposal to each coordinate's learned marginal pmf.
 
@@ -93,9 +135,6 @@ class DiscreteMarginalAdaptation:
         self._dm_min_samples = int(kwargs.get("discrete_min_samples", 10))
         self._dm_n0 = float(kwargs.get("discrete_adapt_n0", DEFAULT_N0))
         self._dm_kappa = float(kwargs.get("discrete_adapt_kappa", DEFAULT_KAPPA))
-        self._dm_count = 0
-        self._dm_hat: dict | None = None      # lazily allocated once the supports are known
-        self._dm_update = None                # cached jit; see _dm_make_update
         #: the per-parameter update methods, read from the same kwarg the sweep reads. Ownership
         #: is a pure function of ``(model, methods)``, so this mixin derives it itself rather than
         #: asking the sweep --- which is composed to its *right* and has not been initialised yet.
@@ -132,90 +171,49 @@ class DiscreteMarginalAdaptation:
     def _dm_lane_dim(self) -> int:
         return self.model.discrete_dim // self._dm_lanes
 
-    # --- the update, compiled once ---
+    # --- the adapter ---
 
-    def _dm_make_update(self):
-        """One jitted step for the whole model: fold in the draw, then regularize.
-
-        Compiled once and reused, rather than dispatched primitive by primitive per parameter per
-        iteration. Eager JAX dispatch is the tax this codebase has paid before (the tempered
-        ladder reseed, the classifier's logistic fit), and it is entirely avoidable here: the dict
-        structure is fixed for the run, so one ``jax.jit`` covers every parameter.
-        """
-        blocks = [(p.name, *self.model.discrete_block(p.name), int(p.lower_value),
-                   int(p.upper_value - p.lower_value + 1))
-                  for p in self._dm_owned]
-        lam = self._dm_lambda
-        L, n = self._dm_lanes, self._dm_lane_dim
-
-        def update(hat, discrete, gain):
-            # `(L, n)`: one lane untempered, one per rung under tempering. `discrete_block` gives
-            # the slice within a *lane*, so the column slice is the same at every temperature.
-            z = discrete.reshape(L, n)
-            new_hat, tables = {}, {}
-            for name, start, stop, lo, ni in blocks:
-                onehot = jax.nn.one_hot(z[:, start:stop] - lo, ni, dtype=float)   # (L, size, ni)
-                h = hat[name] + gain * (onehot - hat[name])
-                new_hat[name] = h
-                tables[name] = (1.0 - lam) * h + lam / ni
-            return new_hat, tables
-
-        return jax.jit(update)
-
-    # --- adaptation ---
-
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        model = self.model
-        if not model.discrete_dim or self._phase is not Phase.WARMUP:
-            return state
-
-        if self._dm_hat is None:
-            owned = self._dm_owned
-            if not owned:
-                # Every discrete parameter uses a method with no proposal to adapt. Say so once:
-                # the mixin is then pure overhead, and the factory would normally not compose it.
-                log.info("discrete marginal adaptation: no parameter uses a proposal table worth "
-                         "learning (each is on an exact conditional update, or has two values, "
-                         "where the proposal is the flip anyway); nothing to adapt.")
-            self._dm_hat = {
-                p.name: jnp.full((self._dm_lanes, p.size,
-                                  int(p.upper_value - p.lower_value + 1)),
-                                 1.0 / int(p.upper_value - p.lower_value + 1), float)
-                for p in owned}
-            self._dm_update = self._dm_make_update() if owned else None
-            wide = [(p.name, int(p.upper_value - p.lower_value + 1))
-                    for p in owned
-                    if int(p.upper_value - p.lower_value + 1) > WIDE_SUPPORT]
-            for name, ni in wide:
-                size = next(p.size for p in owned if p.name == name)
+    def _make_marginal_adapter(self) -> _MarginalAdapter:
+        """Ownership, the warnings about it, and the adapter (built once, at the first warmup
+        iteration that reaches the mixin)."""
+        owned = self._dm_owned if self.model.discrete_dim else []
+        if self.model.discrete_dim and not owned:
+            # Every discrete parameter uses a method with no proposal to adapt. Say so once: the
+            # mixin is then pure overhead, and the factory would normally not compose it.
+            log.info("discrete marginal adaptation: no parameter uses a proposal table worth "
+                     "learning (each is on an exact conditional update, or has two values, "
+                     "where the proposal is the flip anyway); nothing to adapt.")
+        for p in owned:
+            ni = int(p.upper_value - p.lower_value + 1)
+            if ni > WIDE_SUPPORT:
                 log.warning(
                     "discrete marginal adaptation: '%s' has %d values, so its table is %d x %d "
                     "(%.3g MB) and each value will collect only ~1/%d of the draws. The learned "
                     "marginal is unlikely to be worth much this wide --- consider leaving this "
                     "mixin off, or raising the warmup length.",
-                    name, ni, size, ni, size * ni * 4 / 1e6, ni)
+                    p.name, ni, p.size, ni, p.size * ni * 4 / 1e6, ni)
+        if owned:
             log.debug("discrete marginal adaptation over %d parameter(s) %s; tables written from "
-                      "iteration %d on, lambda %.3g", len(owned),
-                      [p.name for p in owned], self._dm_min_samples + 1,
-                      self._dm_lambda)
+                      "iteration %d on, lambda %.3g", len(owned), [p.name for p in owned],
+                      self._dm_min_samples + 1, self._dm_lambda)
+        blocks = [(p.name, *self.model.discrete_block(p.name), int(p.lower_value),
+                   int(p.upper_value - p.lower_value + 1)) for p in owned]
+        lanes = self._dm_lanes if self.model.discrete_dim else 1
+        lane_dim = self._dm_lane_dim if self.model.discrete_dim else 0
+        return _MarginalAdapter(blocks, lanes, lane_dim, self._dm_lambda, self._dm_min_samples,
+                                self._dm_n0, self._dm_kappa)
 
-        # Placed after the allocation block, not inside it: `_dm_hat` is `{}` rather than `None`
-        # once that block has run, so an early return from inside it would be taken on the first
-        # iteration only and every later one would reach a `None` update function.
-        if not self._dm_hat:
-            return state
+    @property
+    def _dm_hat(self) -> dict | None:
+        """The running marginal estimates ``{name: (L, size, n_i)}`` on the host (``None`` before
+        the first warmup iteration)."""
+        a = self.adaptation_state("discrete_marginal")
+        return None if a is None else a["hat"]
 
-        self._dm_count += 1
-        gain = rm_gain(self._dm_count, self._dm_n0, self._dm_kappa)
-        self._dm_hat, tables = self._dm_update(self._dm_hat, state.discrete, gain)
-
-        if self._dm_count > self._dm_min_samples:
-            # Merged, not replaced: dict-valued state fields are shared by convention, so another
-            # mixin adapting a different parameter's proposal must not be clobbered.
-            state = state._replace(
-                discrete_proposal_params={**state.discrete_proposal_params, **tables})
-        return state
+    @property
+    def _dm_count(self) -> int:
+        a = self.adaptation_state("discrete_marginal")
+        return 0 if a is None else int(a["count"])
 
     # --- reporting ---
 
