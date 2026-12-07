@@ -11,6 +11,16 @@
   golden); on CPU, fused and in-chain runs agree bitwise, as does the kernel inside the program.
 - **Warmup boundaries.** A mixin overriding `should_stop()` declares where its answer can change
   (`_next_boundary`; termination: its checks), and `warmup()` raises on a flip anywhere else.
+- **Step size, score mass, learned metric and discrete adaptations ported to Adapters** (GPU warmup
+  plan, Stage 2 point 3). Their adaptation now runs in JAX, fused into the kernel's compiled
+  program whenever no legacy hook sits below them: the factory default and a bci-r2-shaped sampler
+  (learned metric + score mass + line-search step size) fuse all of theirs. Under float32 the
+  adaptation now runs in float32 (it was float64 NumPy). Replayed open loop against the frozen
+  legacy mixins: x64 agreement 1e-16..1e-14 per iteration on every option, float32 within 1.3e-6 of
+  the float64 reference on benign targets. Chains move by those ulps: goldens regenerated; one
+  seed re-pinned; the PT learned-metric funnel test restated on its divergence contrast, with a
+  frozen-step health check (2/20 float32 runs froze, 0/20 legacy). Kesten acceleration now works
+  with a per-rung step size. `fuse_adapters=False` runs every adapter in-chain.
 
 ## v0.1.24
 
