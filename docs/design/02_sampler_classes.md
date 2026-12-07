@@ -82,7 +82,7 @@ transition — where an averaged mass is frozen), and `_initialize_hooks` (once,
 `sampler.initialize()`, before warmup). Termination mixins additionally vote through
 `should_stop()`.
 
-A *legacy* mixin stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state. Ported (GPU plan Stage 2 point 3): `RobbinsMonroStepSize` / `LineSearchStepSizeAdaptation`, `ScoreMassAdaptation`, `MetricAdaptation`, `DiscreteMarginalAdaptation`, `DiscreteRandomWalkAdaptation`. Still legacy: the covariance / low-rank / shaped / relativistic masses, softness, centering and the unit-vector chart, termination, and the PT per-rung hosts and ladder.
+A *legacy* mixin stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state. Ported (GPU plan Stage 2 point 3): `RobbinsMonroStepSize` / `LineSearchStepSizeAdaptation`, `ScoreMassAdaptation`, `MetricAdaptation`, `DiscreteMarginalAdaptation`, `DiscreteRandomWalkAdaptation`, and in a second round `LowRankAdaptation`, `ShapedMetricAdaptation` and `UnitVectorCenteringAdaptation` (its relabel and potential reseed run in-graph). Still legacy: the covariance and relativistic masses, softness, centering, termination, and the PT per-rung hosts and ladder.
 
 ### Adapters: adaptation as pure JAX, and the legacy shim
 

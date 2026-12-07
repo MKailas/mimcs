@@ -515,3 +515,349 @@ def test_float32_adaptation_tracks_the_float64_reference(case, x64):
     config.enable_x64(False)
     got = worst(pairs(replay(ad, stream, cast=to_f32)))
     assert got["written"] <= 1e-5, got
+
+
+# --- round 2: the low-rank trackers ------------------------------------------------------------- #
+
+@pytest.mark.parametrize("kind", ["sanger", "held_basis"])
+@pytest.mark.parametrize("aux", [False, True])
+def test_jax_trackers_reproduce_the_numpy_trackers(kind, aux, x64):
+    """The JAX trackers (`_subspace.JaxTracker`) against the NumPy ones the legacy mixins use, on
+    one correlated stream (400 steps; held basis: block 20, so the init QR and many block ends
+    fall inside). Control: a perturbed clip fraction must differ."""
+    from mimcs.adaptation._stochastic import rm_gain
+    from mimcs.adaptation._subspace import JaxTracker, make_tracker
+    rng = np.random.default_rng(0)
+    n, J = 8, 2
+    A = rng.standard_normal((n, n))
+    v1, v2 = rng.standard_normal(n), rng.standard_normal(n)
+    L = np.linalg.cholesky(A @ A.T / n + 3 * np.outer(v1, v1) + 2 * np.outer(v2, v2)
+                           + 0.1 * np.eye(n))
+    xs = [L @ rng.standard_normal(n) for _ in range(400)]
+    us = [rng.standard_normal(n) for _ in range(400)]
+
+    def run(frac):
+        ref = make_tracker(kind, n, J, 5.0, 0.75, 0.1, 1.0, block=20, gap=5)
+        jt = JaxTracker(kind, n, J, 5.0, 0.75, frac, 1.0, block=20, gap=5, aux=aux)
+        step = jax.jit(lambda s, x, lr, c, a: jt.step(s, x, lr, c, a))
+        s, pairs = jt.init(), []
+        for t, (x, u) in enumerate(zip(xs, us), start=1):
+            lr = rm_gain(t, 5.0, 0.75)
+            ref.step(x, lr, t, u if aux else None)
+            s = step(s, x, lr, t, u if aux else None)
+            # copies: the NumPy trackers update their arrays in place (`self.lam += ...`)
+            p = {"lam": (s["lam"], np.array(ref.lam)), "W": (s["W"], np.array(ref.W)),
+                 "gamma": (jt.gamma(s), np.array(ref.gamma()))}
+            if aux:
+                p["lam_aux"] = (s["lam_aux"], np.array(ref.lam_aux))
+            pairs.append(p)
+        return worst(pairs)
+
+    got = run(0.1)
+    assert max(got.values()) <= 1e-10, got
+    assert run(0.11)["lam"] > 1e-6
+
+
+# --- round 2: unit-vector centering ------------------------------------------------------------- #
+
+def _uv_case(mixin, problem, seed=1, **kw):
+    """`nuts(unit_vector_center=True)` with `mixin` as the centering (the testing builder imports
+    it from mimcs.adaptation at call time). fuse_adapters=False keeps the loop on _kernel_jit."""
+    import mimcs.adaptation as A
+    from mimcs.testing import nuts
+    saved = A.UnitVectorCenteringAdaptation
+    A.UnitVectorCenteringAdaptation = mixin
+    try:
+        return nuts(unit_vector_center=True, fuse_adapters=False,
+                    unit_vector_min_samples=20, **kw)(problem.model, seed)
+    finally:
+        A.UnitVectorCenteringAdaptation = saved
+
+
+def _uv_extract(s, st):
+    out = {"coordinate": st.coordinate, "log_prob": st.log_prob,
+           "grads": np.concatenate([np.ravel(g) for g in st.potential_grads.values()]),
+           "hyper": [np.asarray(x) for x in jax.tree.leaves(st.chart_hyperparams)]}
+    for i, _, _, _ in s._uv_params:
+        out[f"pole{i}"] = s._uv_pole[i]
+        out[f"scale{i}"] = s._uv_log_scale[i]
+    return out
+
+
+def _uv_pairs(stream, out, idx):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        p = {"coordinate": (st.coordinate, o["coordinate"]), "log_prob": (st.log_prob, o["log_prob"]),
+             "grads": (np.concatenate([np.ravel(g) for g in st.potential_grads.values()]), o["grads"]),
+             "hyper": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.chart_hyperparams)]),
+                       np.concatenate([np.ravel(x) for x in o["hyper"]]))}
+        for i in idx:
+            p[f"pole{i}"] = (a["pole"][str(i)], o[f"pole{i}"])
+            p[f"scale{i}"] = (a["log_scale"][str(i)], o[f"scale{i}"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("which", ["vmf", "array"])
+def test_unit_vector_port_replays_the_legacy_adaptation(which, x64):
+    from mimcs.adaptation import UnitVectorCenteringAdaptation as Ported
+    from mimcs.testing import unit_vector_array, von_mises_fisher
+    problem = von_mises_fisher(kappa=5.0) if which == "vmf" else unit_vector_array()
+    ref = _uv_case(legacy.UnitVectorCenteringAdaptation, problem)
+    idx = [i for i, _, _, _ in ref._uv_params]
+    stream = capture(ref, 200, _uv_extract)
+    ad = _ported_adapter(_uv_case(Ported, problem), Ported)
+    got = worst(_uv_pairs(stream, replay(ad, stream), idx))
+    assert max(got.values()) <= 1e-10, got
+    ad.target_frac += 0.05
+    control = worst(_uv_pairs(stream, replay(ad, stream), idx))
+    assert control["hyper"] > 1e-6 and control["coordinate"] > 1e-6, control
+
+
+# --- round 2: low-rank mass --------------------------------------------------------------------- #
+
+def _gauss8():
+    """An 8-d Gaussian with two strong directions (rank-2 structure for the tracker to find)."""
+    rng = np.random.default_rng(5)
+    v1, v2 = rng.standard_normal(8), rng.standard_normal(8)
+    C = np.diag(np.linspace(0.5, 2.0, 8)) + 4 * np.outer(v1, v1) / 8 + 2 * np.outer(v2, v2) / 8
+    P = jnp.asarray(np.linalg.inv(C))
+    return Model([EuclideanParameter("x", (8,))], {"lp": lambda p: -0.5 * p["x"] @ P @ p["x"]})
+
+
+LOWRANK_CASES = {
+    "held_basis": dict(),
+    "sanger": dict(lowrank_tracker="sanger"),
+    "geometric": dict(mass_target="geometric"),
+    "geometric_marginal": dict(mass_target="geometric", geometric_spread="marginal"),
+    "ema": dict(mass_ema=True),
+    "ema_warmup": dict(mass_ema_warmup=True),
+}
+
+
+def _lowrank_case(mixin, opts, seed=1):
+    from mimcs.hmc import LowRankQuadraticKinetic
+    m = _gauss8()
+    cls = make_sampler_class(mixin, NUTS)
+    return cls(m, init_position=np.zeros(8), seed=seed, step_size=0.3,
+               kinetics=[LowRankQuadraticKinetic(id="T", rank=2)], lowrank_min_samples=30,
+               lowrank_block=20, **opts)
+
+
+def _lowrank_extract(s, st):
+    b = s._lr_blocks["T"]
+    D, V = st.ham_params["T"]
+    out = {"D": D, "VtV": np.asarray(V).T @ np.asarray(V), "log_D": np.array(b.log_D),
+           "log_clip": float(b.log_clip), "lam": np.array(b._tracker.lam),
+           "WWt": np.asarray(b._tracker.W) @ np.asarray(b._tracker.W).T}
+    if getattr(b._tracker, "lam_aux", None) is not None:
+        out["lam_aux"] = np.array(b._tracker.lam_aux)
+    if b._ema is not None and b._ema.value() is not None:
+        out["ema"] = np.array(b._ema.value())
+    return out
+
+
+def _lowrank_pairs(stream, out, ad):
+    (kid, _, _, tracker), = ad.blocks
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"][kid]
+        D, V = st.ham_params[kid]
+        W = np.asarray(b["tracker"]["W"])
+        p = {"D": (D, o["D"]), "VtV": (np.asarray(V).T @ np.asarray(V), o["VtV"]),
+             "log_D": (b["log_D"], o["log_D"]), "log_clip": (b["log_clip"], o["log_clip"]),
+             "lam": (b["tracker"]["lam"], o["lam"]), "WWt": (W @ W.T, o["WWt"])}
+        if "lam_aux" in o:
+            p["lam_aux"] = (b["tracker"]["lam_aux"], o["lam_aux"])
+        if "ema" in o:
+            p["ema"] = (np.exp(b["ema"]), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(LOWRANK_CASES))
+def test_lowrank_port_replays_the_legacy_adaptation(case, x64):
+    """Sign-free comparisons for the directions (``V^T V``, ``W W^T``): a QR may flip a column's
+    sign without changing the mass. 300 iterations: burn-in 30, then the held basis's init QR
+    (4 scores) and ~13 block ends."""
+    from mimcs.adaptation import LowRankAdaptation as Ported
+    opts = LOWRANK_CASES[case]
+    stream = capture(_lowrank_case(legacy.LowRankAdaptation, opts), 300, _lowrank_extract)
+    ad = _ported_adapter(_lowrank_case(Ported, opts), Ported)
+    got = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+    assert control["D"] > 1e-6, control
+
+
+def test_lowrank_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import LowRankAdaptation as Ported
+    from mimcs.hmc import LowRankQuadraticKinetic
+    from mimcs.pt import parallel_tempering
+
+    def pt(mixin):
+        return parallel_tempering(_gauss8(), n_temperatures=3, seed=4, beta_min=0.3,
+                                  kinetics=[LowRankQuadraticKinetic(id="T", rank=2)],
+                                  adapt_mixins=(mixin,), mass_target="geometric",
+                                  lowrank_min_samples=20, lowrank_block=15)
+
+    ref = pt(legacy.LowRankAdaptation)
+    streams = capture_hosts(ref, 120, _lowrank_extract)
+    assert sum(bool(r.replaced) for st in streams for r in st.raw) >= 3, "no swaps: vacuous"
+    ported = pt(Ported)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+        assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- round 2: shaped metric --------------------------------------------------------------------- #
+
+def _shaped_case(mixin, expr, shape, algo=None, seed=1, pt=False):
+    import mimcs.factory.build as B
+    from mimcs.factory import analyze
+    from mimcs.testing import neal_funnel_blocks
+    saved = B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS
+    B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = mixin, saved[1] + (mixin,)
+    try:
+        spec = analyze(neal_funnel_blocks(dim=5, scale=3.0).model, blocks=[["v"], ["x"]])
+        for b in spec.blocks:
+            if b.names == ["x"]:
+                b.kind, b.params = "learned_metric", {"metric": expr, "shape": shape}
+        spec.terminate = None
+        spec.algo_kwargs = {**spec.algo_kwargs, "fuse_adapters": False,
+                            "shaped_min_samples": 20, "shaped_block": 15, **(algo or {})}
+        if pt:
+            spec.base = "pt_nuts"
+            spec.tempering_params = {"n_temperatures": 3, "beta_min": 0.5}
+        return spec.build(seed=seed)
+    finally:
+        B.ShapedMetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = saved
+
+
+def _shape_matrix(shape):
+    """The shape A, sign-free: K K^T (dense) or W diag(gamma) W^T (low-rank)."""
+    if isinstance(shape, (tuple, list)):
+        W, g = (np.asarray(x, np.float64) for x in shape)
+        return W @ np.diag(g) @ W.T
+    K = np.asarray(shape, np.float64)
+    return K @ K.T
+
+
+def _flat(tree):
+    return np.concatenate([np.ravel(np.asarray(x, np.float64)) for x in jax.tree.leaves(tree)])
+
+
+def _shaped_extract(s, st):
+    kid = "x"
+    out = {"diag": _flat(st.ham_params[kid]["diag"]), "A": _shape_matrix(st.ham_params[kid]["shape"]),
+           "raw": _flat(s._shp_diag[kid]), "log_clip": np.array(s._shp_clips[kid].log_clip),
+           "shared_clip": np.array(s._shp_clips[kid].shared_clip),
+           "counts": np.array([s._shp_nonfinite.get(kid, 0), s._shp_capped.get(kid, 0)], float)}
+    if kid in s._shp_ema:
+        out["ema"] = _flat(s._shp_ema[kid])
+    return out
+
+
+def _shaped_pairs(stream, out):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"]["x"]
+        p = {"diag": (_flat(st.ham_params["x"]["diag"]), o["diag"]),
+             "A": (_shape_matrix(st.ham_params["x"]["shape"]), o["A"]),
+             "raw": (_flat(b["params"]), o["raw"]), "log_clip": (b["log_clip"], o["log_clip"]),
+             "shared_clip": (b["shared_clip"], o["shared_clip"]),
+             "counts": (np.array([b["nonfinite"], b["capped"]], float), o["counts"])}
+        if "ema" in o:
+            p["ema"] = (_flat(b["ema"]), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+def _shaped_exprs():
+    from mimcs.hmc.metric_expr import Exp
+    return {"funnel": Exp("v"), "shared": Exp("v", shared_weights=(0,)) + Exp(shared_bias=(0,))}
+
+
+SHAPED_CASES = {
+    "dense": ("funnel", "dense", {}),
+    "dense_geometric": ("funnel", "dense", {"mass_target": "geometric"}),
+    "lowrank_held_basis": ("funnel", ("lowrank", 2), {}),
+    "lowrank_sanger": ("funnel", ("lowrank", 2), {"shaped_tracker": "sanger"}),
+    "lowrank_geometric": ("funnel", ("lowrank", 2), {"mass_target": "geometric"}),
+    "dense_shared_leaves": ("shared", "dense", {}),
+    "centred": ("funnel", ("lowrank", 2), {"metric_center_grad": True}),
+    "ema_warmup": ("funnel", "dense", {"mass_ema_warmup": True}),
+}
+
+
+@pytest.mark.parametrize("case", list(SHAPED_CASES))
+def test_shaped_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import ShapedMetricAdaptation as Ported
+    ek, shape, algo = SHAPED_CASES[case]
+    expr = _shaped_exprs()[ek]
+    stream = capture(_shaped_case(legacy.ShapedMetricAdaptation, expr, shape, algo), 250,
+                     _shaped_extract)
+    assert not np.allclose(stream.out[-1]["A"], np.eye(4)) or shape != "dense", "A never moved"
+    ad = _ported_adapter(_shaped_case(Ported, expr, shape, algo), Ported)
+    got = worst(_shaped_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_shaped_pairs(stream, replay(ad, stream)))
+    assert control["raw"] > 1e-6, control
+
+
+def test_shaped_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import ShapedMetricAdaptation as Ported
+    expr = _shaped_exprs()["funnel"]
+    ref = _shaped_case(legacy.ShapedMetricAdaptation, expr, ("lowrank", 2),
+                       {"mass_target": "geometric"}, pt=True)
+    streams = capture_hosts(ref, 100, _shaped_extract)
+    ported = _shaped_case(Ported, expr, ("lowrank", 2), {"mass_target": "geometric"}, pt=True)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_shaped_pairs(stream, replay(ad, stream)))
+        assert max(got.values()) <= 1e-10, (k, got)
+
+
+@pytest.mark.parametrize("case", ["lowrank:held_basis", "lowrank:geometric", "shaped:dense",
+                                  "shaped:lowrank_held_basis", "unit_vector:vmf"])
+def test_round_two_float32_adaptation_tracks_the_float64_reference(case, x64):
+    """Round 2 at float32 against the float64 legacy reference (300 iterations). Measured over
+    600: D / diag / chart / pole <= 3e-6; the tracker-built low-rank parts (V^T V, the shaped
+    A) <= 1.1e-5 --- an eigen-tracker's directions are the f32-softest quantity here."""
+    from _replay import to_f32
+    from mimcs.adaptation import (LowRankAdaptation, ShapedMetricAdaptation,
+                                  UnitVectorCenteringAdaptation)
+    from mimcs.testing import von_mises_fisher
+    kind, name = case.split(":")
+    if kind == "lowrank":
+        opts = LOWRANK_CASES[name]
+        stream = capture(_lowrank_case(legacy.LowRankAdaptation, opts), 300, _lowrank_extract)
+        ad = _ported_adapter(_lowrank_case(LowRankAdaptation, opts), LowRankAdaptation)
+        pairs = lambda out: _lowrank_pairs(stream, out, ad)
+        bounds = {"D": 1e-5, "VtV": 1e-4}
+    elif kind == "shaped":
+        ek, shape, algo = SHAPED_CASES[name]
+        expr = _shaped_exprs()[ek]
+        stream = capture(_shaped_case(legacy.ShapedMetricAdaptation, expr, shape, algo), 300,
+                         _shaped_extract)
+        ad = _ported_adapter(_shaped_case(ShapedMetricAdaptation, expr, shape, algo),
+                             ShapedMetricAdaptation)
+        pairs = lambda out: _shaped_pairs(stream, out)
+        bounds = {"diag": 1e-5, "A": 1e-4}
+    else:
+        prob = von_mises_fisher(kappa=5.0)
+        ref = _uv_case(legacy.UnitVectorCenteringAdaptation, prob)
+        idx = [i for i, _, _, _ in ref._uv_params]
+        stream = capture(ref, 300, _uv_extract)
+        ad = _ported_adapter(_uv_case(UnitVectorCenteringAdaptation, prob),
+                             UnitVectorCenteringAdaptation)
+        pairs = lambda out: _uv_pairs(stream, out, idx)
+        bounds = {"hyper": 1e-5, "coordinate": 1e-5, f"pole{idx[0]}": 1e-5}
+    config.enable_x64(False)
+    got = worst(pairs(replay(ad, stream, cast=to_f32)))
+    assert all(got[k] <= b for k, b in bounds.items()), got

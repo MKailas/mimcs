@@ -402,3 +402,29 @@ def test_compile_compiles_the_one_program_both_phases_run():
     assert s._kernel_jit._cache_size() == 0
     plain = _run(_toy_sampler(ToyStepSize), 20, 10)
     _same_run(s, plain, names=("toy_rm",))             # and compile() moved nothing
+
+
+def test_unit_vector_centering_runs_fused_as_the_deepest_adaptation():
+    """The unit-vector chart fit sits deepest in the testing builder (below the legacy covariance
+    mass), so it fuses: its relabel and potential reseed run inside the kernel's program."""
+    from mimcs.adaptation import UnitVectorCenteringAdaptation
+    from mimcs.testing import nuts, von_mises_fisher
+    s = nuts(unit_vector_center=True, unit_vector_min_samples=10)(von_mises_fisher().model, 0)
+    assert s._adapter_mode(UnitVectorCenteringAdaptation) == "fused"
+    s.warmup(30)
+    pole, _ = s.unit_vector_chart("x")
+    assert np.all(np.isfinite(np.asarray(pole))) and s._uv_count == 30
+
+
+def test_factory_low_rank_and_shaped_blocks_fuse_with_the_rest():
+    """Round 2 of the ports: the golden's factory configurations --- a learned metric, a dense and
+    a low-rank block (`factory_blocks`); a shaped dense metric under the geometric target
+    (`geometric_shaped`) --- run every adaptation below the (legacy) termination fused."""
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).parent))
+    from _golden_stage1_capture import golden_cases
+    cases = golden_cases()
+    s = cases["factory_blocks"][0]()
+    assert sorted(a.name for a in s._fused()) == ["lowrank", "metric", "score_mass", "step_size"]
+    s = cases["geometric_shaped"][0]()
+    assert sorted(a.name for a in s._fused()) == ["score_mass", "shaped", "step_size"]

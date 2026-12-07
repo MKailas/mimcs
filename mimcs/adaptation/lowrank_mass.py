@@ -48,9 +48,13 @@ arbitrary directions would be stiffened straight back to the score's scale.
 
 The two run at slightly separated time scales via a short burn-in (``lowrank_min_samples``):
 until then only ``D`` adapts (``gamma = 0``, a pure diagonal mass), so the whitening settles
-before the eigenvectors start tracking. All stochastic-approximation math is done on the Python
-object in float64; only the packed ``(D, V)`` (with ``V[j] = sqrt(gamma_j) * sqrt(D) * v_j``)
-crosses into the JAX state at ``ham_params[kinetic.id]``. The shared schedule ``(n + n0)^{-kappa}``
+before the eigenvectors start tracking. All stochastic-approximation state is that of an
+:class:`~mimcs.samplers.adapters.Adapter` (``_LowRankAdapter``: pure JAX, kept beside the sampler
+state, runnable inside the kernel's compiled program, in the run's own precision; the trackers are
+:class:`~mimcs.adaptation._subspace.JaxTracker`); only the packed ``(D, V)`` (with
+``V[j] = sqrt(gamma_j) * sqrt(D) * v_j``) crosses into the JAX state at ``ham_params[kinetic.id]``.
+(``_LowRankBlock`` and ``_Sanger``, the NumPy form of the same step, stay: the frozen legacy mixin,
+the port's replay reference, is built on them.) The shared schedule ``(n + n0)^{-kappa}``
 (kappa=0.75, n0=5) drives every update. Smoothing is optional and off by default, as for every
 mass adaptation except the learned metrics (:mod:`mimcs.adaptation._ema`): ``mass_ema`` keeps an EMA of the *diagonal* ``D``
 (log space) and freezes it for sampling, and ``mass_ema_warmup`` also lets it drive warmup --- the
@@ -64,15 +68,16 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 
-from .._host import gather_host, host_array, total_score
 from .._logging import get_logger
-from ..samplers.base import Phase
+from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import LogEMA, ema_options
-from ._subspace import _NormClip, aux_gamma, make_tracker, tracker_kwargs
-from ._geometric import MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker
+from ._subspace import JaxTracker, _NormClip, aux_gamma, make_tracker, tracker_kwargs
+from ._geometric import (MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker, window_init,
+                         window_step)
 
 log = get_logger(__name__)
 
@@ -227,9 +232,167 @@ class _LowRankBlock:
         return self._pack(D)
 
 
+class _LowRankAdapter(Adapter):
+    """Every low-rank block's step: :class:`_LowRankBlock.update`, operation for operation, as pure
+    functions of a state pytree. ``blocks``: ``(kinetic id, d, kinetic, JaxTracker)``."""
+
+    name = "lowrank"
+
+    def __init__(self, blocks, *, n0, kappa, clip_frac, center_grad, mass_lr_const, min_samples,
+                 ema, ema_warmup, target, spread, lag):
+        self.blocks = blocks
+        self.n0, self.kappa, self.clip_frac = n0, kappa, clip_frac
+        self.center_grad, self.mass_lr_const, self.min_samples = (center_grad, mass_lr_const,
+                                                                  min_samples)
+        self.ema, self.ema_warmup = ema or ema_warmup, ema_warmup
+        self.geometric, self.spread, self.k = target == "geometric", spread, lag
+        self.c = SPREAD_CONSTANT[spread]
+
+    def init(self, state):
+        a = {"blocks": {}}
+        if self.geometric and self.spread == "difference":
+            a["window"] = window_init(state.coordinate.shape[0], self.k, state.coordinate.dtype)
+        for kid, d, _, tracker in self.blocks:
+            b = {"count": jnp.zeros((), jnp.int32), "mean_grad": jnp.zeros(d, float),
+                 "mean_spread": jnp.zeros(d, float), "log_D": jnp.zeros(d, float),
+                 "log_clip": jnp.zeros((), float), "tracker": tracker.init()}
+            if self.ema:
+                b["ema"], b["ema_set"] = jnp.zeros(d, float), jnp.zeros((), bool)
+            a["blocks"][kid] = b
+        return a
+
+    def _spread(self, a, info):
+        """``SpreadTracker.observe``'s ``u`` (the window advanced in ``a``)."""
+        src = info.raw
+        if self.spread == "marginal":
+            return src.coordinate
+        start, end = getattr(src, "start", None), getattr(src, "end", None)
+        replaced = getattr(src, "replaced", False)
+        if start is None or end is None:
+            if info.pre is None:
+                raise RuntimeError(
+                    "geometric low-rank mass: no move to read. A plain sampler hands the adapter "
+                    "the kernel's input (StepInfo.pre); a rung host must pass state.start and "
+                    "state.end")
+            start, end = info.pre.coordinate, src.coordinate
+        a["window"], u, _ = window_step(a["window"], start, end, replaced, self.k)
+        return u
+
+    def step(self, a, state, info):
+        if not self.blocks:
+            return a, state, {}
+        a = dict(a)
+        spread = self._spread(a, info) if self.geometric else None
+        total = sum(state.potential_grads.values())               # total potential gradient
+        new, blocks, rec = {}, {}, {}
+        for kid, d, kin, tracker in self.blocks:
+            b = dict(a["blocks"][kid])
+            count = b["count"] + 1
+            b["count"] = count
+            lr = (count + self.n0) ** (-self.kappa)
+            score = kin._gather(total)
+            # Centre the score (E[g] -> 0 at stationarity, so the mass fits the covariance).
+            g_c = score - b["mean_grad"] if self.center_grad else score
+            if self.center_grad:
+                b["mean_grad"] = b["mean_grad"] + lr * (score - b["mean_grad"])
+            u = None
+            if self.geometric:
+                s_raw = kin._gather(spread)
+                centre = self.center_grad or self.spread == "marginal"
+                u = s_raw - b["mean_spread"] if centre else s_raw
+                if centre:
+                    b["mean_spread"] = b["mean_spread"] + lr * (s_raw - b["mean_spread"])
+            # Diagonal D: log-mass SGD with one whole-block norm clip.
+            D = jnp.exp(b["log_D"])
+            grad = 0.5 * ((1.0 if u is None else D * u ** 2 / self.c) - g_c ** 2 / D)
+            gnorm = jnp.sqrt(jnp.sum(grad ** 2))
+            thr = jnp.exp(b["log_clip"])
+            scale = jnp.minimum(1.0, thr / (gnorm + 1e-12))
+            b["log_clip"] = b["log_clip"] + lr * ((gnorm > thr).astype(thr.dtype)
+                                                  - self.clip_frac)
+            step = (self.mass_lr_const * lr) * scale * grad
+            if u is not None:                                     # trust region (_geometric)
+                rec[f"{kid}/capped"] = jnp.any(jnp.abs(step) > MAX_LOG_STEP)
+                step = jnp.clip(step, -MAX_LOG_STEP, MAX_LOG_STEP)
+            b["log_D"] = b["log_D"] - step
+            D = jnp.exp(b["log_D"])
+            if self.ema:                                          # EMA of D in log space
+                x = jnp.log(D)
+                b["ema"] = jnp.where(b["ema_set"], b["ema"] + lr * (x - b["ema"]), x)
+                b["ema_set"] = jnp.ones((), bool)
+                if self.ema_warmup:
+                    D = jnp.exp(b["ema"])                          # the EMA drives warmup
+            # Rank-J part, after the diagonal burn-in: the tracker on the whitened score.
+            aux = None if u is None else jnp.sqrt(D / self.c) * u
+            b["tracker"] = jax.lax.cond(
+                count > self.min_samples,
+                lambda s: tracker.step(s, g_c / jnp.sqrt(D), lr, count, aux),
+                lambda s: s, b["tracker"])
+            new[kid] = self._pack(tracker, b["tracker"], D)
+            blocks[kid] = b
+        a["blocks"] = blocks
+        return a, state._replace(ham_params={**state.ham_params, **new}), rec
+
+    @staticmethod
+    def _pack(tracker, s, D):
+        """``(D, V)``, ``V[j] = sqrt(gamma_j) sqrt(D) v_j``."""
+        gamma = tracker.gamma(s)
+        V = jnp.sqrt(gamma)[:, None] * (jnp.sqrt(D)[None, :] * s["W"].T)
+        return D, V
+
+    def finalize(self, a, state):
+        """``_LowRankBlock.finalized``: repack with the EMA ``D`` (when set) or the raw one."""
+        if not self.blocks:
+            return state
+        hp = dict(state.ham_params)
+        for kid, _, _, tracker in self.blocks:
+            b = a["blocks"][kid]
+            D = jnp.exp(b["log_D"])
+            if self.ema:
+                D = jnp.where(b["ema_set"], jnp.exp(b["ema"]), D)
+            hp[kid] = self._pack(tracker, b["tracker"], D)
+        return state._replace(ham_params=hp)
+
+
+class _TrackerView:
+    """A read-only host view of a block's tracker state, under the legacy trackers' names."""
+
+    def __init__(self, kind, s, gamma):
+        self.kind = kind
+        for k, v in s.items():
+            setattr(self, k, np.asarray(v))
+        self._gamma = np.asarray(gamma)
+        self.log_clip_w = float(s["log_clip_w"])
+
+    def gamma(self):
+        return self._gamma
+
+
+class _LowRankView:
+    """A read-only host view of one low-rank block (``log_D``, ``mean_grad``, ``mean_spread``,
+    ``log_clip``, ``count``, ``capped``, ``target``, ``_tracker``, ``_ema``)."""
+
+    class _EMA:
+        def __init__(self, avg, is_set):
+            self._avg, self._set = avg, bool(is_set)
+
+        def value(self):
+            return np.exp(self._avg) if self._set else None
+
+    def __init__(self, b, gamma, kind, target, capped):
+        for k in ("log_D", "mean_grad", "mean_spread"):
+            setattr(self, k, np.asarray(b[k]))
+        self.log_clip, self.count, self.target = float(b["log_clip"]), int(b["count"]), target
+        self.capped = [] if capped is None else [int(i) + 1 for i in np.flatnonzero(capped)]
+        self._tracker = _TrackerView(kind, b["tracker"], gamma)
+        self._ema = self._EMA(np.asarray(b["ema"]), b["ema_set"]) if "ema" in b else None
+
+
+@adapter_mixin(lambda owner: owner._make_lowrank_adapter())
 class LowRankAdaptation:
     """Mixin: adapt each :class:`~mimcs.hmc.LowRankQuadraticKinetic` block's diagonal-plus-rank-J
-    mass to its score covariance (diagonal by log-mass SGD, low-rank by Sanger/Oja)."""
+    mass to its score covariance (diagonal by log-mass SGD, low-rank by a held-basis or Sanger
+    tracker)."""
 
     def _init_hooks(self, **kwargs):
         self._lr_n0 = float(kwargs.get("lowrank_n0", DEFAULT_N0))
@@ -243,9 +406,8 @@ class LowRankAdaptation:
         # The rank-J tracker (``_subspace.TRACKERS``) and the held basis's knobs.
         self._lr_tracker = str(kwargs.get("lowrank_tracker", "held_basis"))
         self._lr_tracker_kwargs = tracker_kwargs(kwargs, "lowrank")
-        self._lr_blocks: dict | None = None    # {kinetic id: _LowRankBlock}
-        # The fitted target, shared with ScoreMassAdaptation (``mass_target``, :mod:`._geometric`).
-        # The spread's options and window (the kernel's start coordinates; :mod:`._geometric`).
+        # The fitted target, shared with ScoreMassAdaptation (``mass_target``, :mod:`._geometric`);
+        # the tracker parses and validates the options, the window is adapter state.
         self._lr_track = SpreadTracker(kwargs)
         self._lr_target, self._lr_spread = self._lr_track.target, self._lr_track.spread
         super()._init_hooks(**kwargs)
@@ -258,56 +420,39 @@ class LowRankAdaptation:
                 if getattr(k, "rank", None) is not None and k.mass_mode is None
                 and not getattr(k, "is_shaped", False)]
 
-    def _preprocess_hooks(self, state):
-        state = super()._preprocess_hooks(state)
-        self._lr_track.capture(state)
-        return state
+    def _make_lowrank_adapter(self) -> _LowRankAdapter:
+        blocks = []
+        n = self.model.coord_dim
+        for k in self._lowrank_kinetics():
+            d = int(k._gather(jnp.zeros(n)).shape[0])
+            tracker = JaxTracker(self._lr_tracker, d, k.rank, self._lr_n0, self._lr_kappa,
+                                 self._lr_clip_frac, self._lr_oja_const,
+                                 aux=self._lr_target == "geometric", **self._lr_tracker_kwargs)
+            blocks.append((k.id, d, k, tracker))
+            log.debug("low-rank mass adaptation on block %r: %d coordinate(s), rank %d, %s "
+                      "tracker, %s target", k.id, d, k.rank, self._lr_tracker, self._lr_target)
+        return _LowRankAdapter(
+            blocks, n0=self._lr_n0, kappa=self._lr_kappa, clip_frac=self._lr_clip_frac,
+            center_grad=self._lr_center_grad, mass_lr_const=self._lr_mass_lr_const,
+            min_samples=self._lr_min_samples, ema=self._lr_ema, ema_warmup=self._lr_ema_warmup,
+            target=self._lr_target, spread=self._lr_spread, lag=self._lr_track.k)
 
-    def _host_prefetch(self, state) -> list:
-        """What this hook will read on the host this iteration (``mimcs._host``)."""
-        out = super()._host_prefetch(state)
-        if self._phase is Phase.WARMUP and self._lowrank_kinetics():
-            out.append(total_score(self, state))
-            if self._lr_track.active:
-                out += [state.coordinate, self._lr_track.pre]
-        return out
+    @property
+    def _lr_blocks(self) -> dict | None:
+        """``{kinetic id: block view}`` on the host (``None`` before the first warmup iteration)."""
+        a = self.adaptation_state("lowrank")
+        if a is None or not a["blocks"]:
+            return None
+        rec = self.adaptation_records("lowrank")
+        ad = self._adapter_of(LowRankAdaptation)
+        trackers = {kid: tr for kid, _, _, tr in ad.blocks}
+        return {kid: _LowRankView(b, trackers[kid].gamma(b["tracker"]), self._lr_tracker,
+                                  self._lr_target, rec.get(f"{kid}/capped"))
+                for kid, b in a["blocks"].items()}
 
-    def _postprocess_hooks(self, state):
-        spread = None               # read off the kernel's output, before other hooks run
-        if self._lr_track.active and self._phase is Phase.WARMUP:
-            spread = self._lr_track.observe(state, host=lambda x: host_array(self, x)).u
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-        kinetics = self._lowrank_kinetics()
-        if not kinetics:
-            return state
-        if self._lr_blocks is None:
-            self._lr_blocks = {}
-        total_grad = host_array(self, total_score(self, state))     # one copy for every block
-        new = {}
-        for k in kinetics:
-            score = np.asarray(gather_host(k, total_grad), dtype=float)
-            if k.id not in self._lr_blocks:
-                self._lr_blocks[k.id] = _LowRankBlock(
-                    score.shape[0], k.rank, self._lr_n0, self._lr_kappa, self._lr_clip_frac,
-                    self._lr_center_grad, self._lr_mass_lr_const, self._lr_oja_const,
-                    self._lr_min_samples, self._lr_ema, self._lr_ema_warmup,
-                    self._lr_tracker, self._lr_tracker_kwargs,
-                    target=self._lr_target, spread=self._lr_spread)
-                log.debug("low-rank mass adaptation started on block %r: %d coordinate(s), "
-                          "rank %d, %s tracker, %s target", k.id, score.shape[0], k.rank,
-                          self._lr_tracker, self._lr_target)
-            u = None if spread is None else np.asarray(k._gather(spread), dtype=float)
-            new[k.id] = self._lr_blocks[k.id].update(score, u)
-        return state._replace(ham_params={**state.ham_params, **new})
-
-    def _finalize_hooks(self, state):
-        """Freeze each block's mass (the EMA of D under ``mass_ema``, final eigenvectors)."""
-        state = super()._finalize_hooks(state)
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
         if self._lr_blocks:
-            frozen = {kid: b.finalized() for kid, b in self._lr_blocks.items()}
-            state = state._replace(ham_params={**state.ham_params, **frozen})
-            log.debug("froze the low-rank mass of block(s) %s (%s diagonal, final "
-                      "eigenvectors)", sorted(frozen), "EMA" if self._lr_ema else "raw")
-        return state
+            log.debug("low-rank mass of block(s) %s: frozen for sampling with the %s diagonal and "
+                      "the final eigenvectors", sorted(self._lr_blocks),
+                      "EMA" if self._lr_ema else "raw")

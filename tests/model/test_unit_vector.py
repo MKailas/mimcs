@@ -265,13 +265,14 @@ def test_frechet_pole_finds_the_axis_of_a_great_circle():
     circle = np.column_stack([np.cos(phi), np.sin(phi), np.zeros_like(phi)])   # axis = e_3
     assert np.linalg.norm(circle.mean(0)) < 0.05, "E[x] should be ~0: nothing for a mean to find"
 
-    sampler = nuts(unit_vector_center=True)(uniform_sphere(3).model, 0)
+    # The estimator itself: the adapter's pole step, Exp_p(gain * Log_p(-x)), over the draws.
+    from mimcs.adaptation.unit_vector import _geodesic_step
     start = np.array([0.6, 0.5, 0.62]); start /= np.linalg.norm(start)
-    sampler._uv_pole[0] = jnp.asarray(start)
+    pole = jnp.asarray(start)
     for n, x in enumerate(circle, start=1):
-        sampler._uv_pole_step(0, rm_gain(n), jnp.asarray(x))
+        pole = _geodesic_step(pole, -jnp.asarray(x), rm_gain(n))
 
-    pole = np.asarray(sampler._uv_pole[0])
+    pole = np.asarray(pole)
     assert abs(abs(float(pole[2])) - 1.0) < 0.05, f"pole {pole} did not reach the circle's axis"
 
 

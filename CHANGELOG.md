@@ -22,6 +22,11 @@
   frozen-step health check, and the Anderson-vs-Picard test on 8 seeds (each measured over 8-24
   seeds in both arms). Kesten acceleration now works with a per-rung step size.
   `fuse_adapters=False` runs every adapter in-chain.
+- **Low-rank mass, shaped metric and unit-vector centering ported to Adapters** (second round).
+  The low-rank trackers (held basis, Sanger) are pure JAX (`_subspace.JaxTracker`); the shaped
+  metric reuses the learned metric's update and the score mass's dense step; the unit-vector chart
+  fit relabels and reseeds in-graph. Replayed against the frozen legacy mixins: x64 1e-15..3e-13
+  per iteration on every option, PT hosts included. Goldens regenerated.
 
 ## v0.1.24
 

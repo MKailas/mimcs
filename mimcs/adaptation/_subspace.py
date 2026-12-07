@@ -200,3 +200,146 @@ def tracker_kwargs(kwargs, prefix):
     return {"block": int(kwargs.get(f"{prefix}_block", 50)),
             "oversample": None if over is None else int(over),
             "gap": int(kwargs.get(f"{prefix}_gap", 5))}
+
+
+# --- the trackers in JAX (for the ported adapters) ---------------------------------------------- #
+#
+# The same arithmetic as _NormClip / _Sanger / _HeldBasisTracker above, operation for operation, as
+# pure functions of a state dict, so a tracker can run inside the kernel's compiled program. The
+# NumPy classes stay: the frozen legacy mixins (the ports' replay reference) are built on them.
+
+class JaxTracker:
+    """A low-rank tracker's static configuration, with ``init`` / ``step`` / ``gamma`` over a state
+    dict. ``kind`` is ``"sanger"`` or ``"held_basis"``; ``aux`` says whether an auxiliary stream (the
+    geometric target's whitened spread) is tracked."""
+
+    def __init__(self, kind, n, J, n0, kappa, clip_frac, oja_const=1.0, block=50, oversample=None,
+                 gap=5, aux=False):
+        if kind not in TRACKERS:
+            raise ValueError(f"unknown low-rank tracker {kind!r}; expected one of {TRACKERS}")
+        self.kind, self.n, self.J = kind, int(n), int(J)
+        self.n0, self.kappa, self.clip_frac, self.oja_const = n0, kappa, clip_frac, oja_const
+        self.m = min(self.n, self.J + (self.J if oversample is None else int(oversample)))
+        self.block, self.gap = int(block), int(gap)
+        if kind == "held_basis" and self.block <= self.gap:
+            raise ValueError(f"held-basis block ({block}) must exceed its gap ({gap})")
+        self.aux = bool(aux)
+
+    def init(self, dtype=None):
+        import jax.numpy as jnp
+        f = dtype if dtype is not None else float
+        n, J, m = self.n, self.J, self.m
+        s = {"W": jnp.eye(n, dtype=f)[:, :J], "lam": jnp.ones(J, f),
+             "log_clip_w": jnp.asarray(math.log(n), f)}
+        if self.aux:
+            s["lam_aux"] = jnp.ones(J, f)
+            s["log_clip_aux"] = jnp.asarray(math.log(n), f)
+        if self.kind == "held_basis":
+            s.update(buf=jnp.zeros((m, n), f), fill=jnp.zeros((), jnp.int32),
+                     has_q=jnp.zeros((), bool), Q=jnp.zeros((n, m), f), Y=jnp.zeros((n, m), f),
+                     T=jnp.zeros((m, m), f), wT=jnp.zeros((), f),
+                     since=jnp.zeros((), jnp.int32))
+            if self.aux:
+                s["T_aux"] = jnp.zeros((m, m), f)
+        return s
+
+    def _clip(self, log_clip, x, count):
+        """``_NormClip.__call__``: ``(scale * x, new log threshold)``."""
+        import jax.numpy as jnp
+        thr = jnp.exp(log_clip)
+        norm = jnp.sqrt(jnp.sum(x ** 2))
+        scale = jnp.minimum(1.0, thr / (norm + 1e-12))
+        gain = (count + self.n0) ** (-self.kappa)
+        log_clip = log_clip + gain * ((norm > thr).astype(x.dtype) - self.clip_frac)
+        return scale * x, log_clip
+
+    def gamma(self, s):
+        """:func:`aux_gamma`, elementwise."""
+        import jax.numpy as jnp
+        lam = s["lam"]
+        if not self.aux:
+            return jnp.maximum(0.0, lam - 1.0)
+        return jnp.maximum(0.0, jnp.sqrt(jnp.maximum(lam, 0.0)
+                                         / jnp.maximum(s["lam_aux"], 1e-12)) - 1.0)
+
+    def step(self, s, x_w, lr, count, aux=None):
+        s = dict(s)
+        x, s["log_clip_w"] = self._clip(s["log_clip_w"], x_w, count)
+        if self.kind == "sanger":
+            return self._sanger(s, x, lr, count, aux)
+        if aux is not None:
+            aux, s["log_clip_aux"] = self._clip(s["log_clip_aux"], aux, count)
+        return self._held(s, x, lr, aux)
+
+    def _sanger(self, s, x, lr, count, aux):
+        import jax.numpy as jnp
+        W = s["W"]
+        y = W.T @ x                                                  # projections v_j^T x_w
+        W = W + (self.oja_const * lr) * (jnp.outer(x, y) - W @ jnp.triu(jnp.outer(y, y)))
+        W, _ = jnp.linalg.qr(W)                                      # re-orthonormalize
+        s["W"] = W
+        s["lam"] = s["lam"] + lr * (y ** 2 - s["lam"])
+        if aux is not None:
+            a, s["log_clip_aux"] = self._clip(s["log_clip_aux"], aux, count)
+            y_aux = W.T @ a
+            s["lam_aux"] = s["lam_aux"] + lr * (y_aux ** 2 - s["lam_aux"])
+        return s
+
+    def _held(self, s, x, lr, aux):
+        import jax
+        import jax.numpy as jnp
+
+        def fill_buffer(s):
+            s = dict(s)
+            s["buf"] = s["buf"].at[s["fill"]].set(x)
+            s["fill"] = s["fill"] + 1
+
+            def first_basis(s):
+                s = dict(s)
+                s["Q"], _ = jnp.linalg.qr(s["buf"].T)          # QR of the first m scores
+                s["has_q"] = jnp.ones((), bool)
+                return s
+
+            return jax.lax.cond(s["fill"] >= self.m, first_basis, lambda s: s, s)
+
+        def track(s):
+            s = dict(s)
+            Q = s["Q"]
+            y = Q.T @ x
+            s["Y"] = s["Y"] + lr * (jnp.outer(x, y) - s["Y"])
+            s["since"] = s["since"] + 1
+            later = s["since"] > self.gap
+            T = s["T"] + lr * (jnp.outer(y, y) - s["T"])
+            s["T"] = jnp.where(later, T, s["T"])
+            if aux is not None:
+                y_aux = Q.T @ aux
+                Ta = s["T_aux"] + lr * (jnp.outer(y_aux, y_aux) - s["T_aux"])
+                s["T_aux"] = jnp.where(later, Ta, s["T_aux"])
+            s["wT"] = jnp.where(later, (1.0 - lr) * s["wT"] + lr, s["wT"])
+            return jax.lax.cond(s["since"] >= self.block, self._block_end, lambda s: s, s)
+
+        return jax.lax.cond(s["has_q"], track, fill_buffer, s)
+
+    def _block_end(self, s):
+        import jax.numpy as jnp
+        s = dict(s)
+        s["since"] = jnp.zeros((), jnp.int32)
+        has = s["wT"] > 0.0
+        wT = jnp.where(has, s["wT"], 1.0)
+        That = s["T"] / wT
+        ev, U = jnp.linalg.eigh(0.5 * (That + That.T))
+        ev, U = ev[::-1], U[:, ::-1]
+        s["W"] = jnp.where(has, s["Q"] @ U[:, :self.J], s["W"])
+        s["lam"] = jnp.where(has, ev[:self.J], s["lam"])
+        if self.aux:
+            Uj = U[:, :self.J]
+            lam_aux = jnp.einsum("ij,ik,kj->j", Uj, s["T_aux"] / wT, Uj)
+            s["lam_aux"] = jnp.where(has, lam_aux, s["lam_aux"])
+        Qn, _ = jnp.linalg.qr(s["Y"])
+        R = s["Q"].T @ Qn
+        s["Y"] = s["Y"] @ R
+        s["T"] = R.T @ s["T"] @ R
+        if self.aux:
+            s["T_aux"] = R.T @ s["T_aux"] @ R
+        s["Q"] = Qn
+        return s

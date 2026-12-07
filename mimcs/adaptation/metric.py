@@ -330,6 +330,52 @@ def _per_unit_clip_step(params, g, gnorm, shared_norms, log_clip, shared_clip, l
             n_bad.astype(jnp.int32), applied)
 
 
+def _metric_unit_update(b, old, g, gnorm, shared, lr, clip_frac, size, change=None,
+                        ema=False, ema_warmup=False):
+    """One learned block's update after its KL (or geometric) gradient: the per-unit clip, the
+    trust region (``change(params) -> max |log M change|``, geometric target only), the counters,
+    the raw iterate and the EMA. ``b`` is the block's state dict (updated copy returned) and
+    ``old`` its raw iterate; returns ``(b, written)``, ``written`` being what the chain runs with.
+    Shared by :class:`_MetricAdapter` and the shaped metric's ``D(x)``."""
+    b = dict(b)
+    params, b["log_clip"], b["shared_clip"], n_bad, applied = _per_unit_clip_step(
+        old, g, gnorm, shared, b["log_clip"], b["shared_clip"], lr, lr, clip_frac, size)
+    if change is not None:
+        # Trust region (_geometric.MAX_LOG_STEP), on applied steps only.
+        c = change(params)
+        bound = applied & jnp.isfinite(c) & (c > MAX_LOG_STEP)
+        s = jnp.where(bound, MAX_LOG_STEP / jnp.where(bound, c, 1.0), 1.0)
+        shrunk = jax.tree_util.tree_map(lambda x, y: x + s * (y - x), old, params)
+        params = jax.tree_util.tree_map(lambda x, y: jnp.where(bound, x, y), shrunk, params)
+        b["capped"] = b["capped"] + bound.astype(jnp.int32)
+    b["nonfinite"] = b["nonfinite"] + n_bad
+    b["params"] = params                      # == old where nothing was applied
+    written = params
+    if ema:
+        updated = jax.tree_util.tree_map(
+            lambda e, x: jnp.where(b["ema_set"], e + lr * (x - e), x), b["ema"], params)
+        b["ema"] = jax.tree_util.tree_map(lambda x, y: jnp.where(applied, x, y),
+                                          updated, b["ema"])
+        b["ema_set"] = b["ema_set"] | applied
+        if ema_warmup:
+            written = jax.tree_util.tree_map(
+                lambda e, x: jnp.where(b["ema_set"], e, x), b["ema"], params)
+    return b, written
+
+
+def _metric_unit_init(p, size, ema):
+    """A learned block's initial update-unit state (see :class:`_PerUnitClip`) from its params."""
+    shared = [int(leaf.size) for leaf in jax.tree_util.tree_leaves(p) if _is_shared(leaf, size)]
+    b = {"params": p,
+         "log_clip": jnp.full(size, math.log(max(_per_coord_size(p, size), 1)), float),
+         "shared_clip": jnp.asarray([math.log(max(m, 1)) for m in shared], float
+                                    ).reshape(len(shared)),
+         "nonfinite": jnp.zeros((), jnp.int32), "capped": jnp.zeros((), jnp.int32)}
+    if ema:
+        b["ema"], b["ema_set"] = p, jnp.zeros((), bool)
+    return b
+
+
 class _MetricAdapter(Adapter):
     """Every learned block's KL-SGD (or geometric) step: ``MetricAdaptation``'s legacy hook,
     operation for operation, over a state pytree. ``blocks``: ``(kinetic, step fn, change fn)``."""
@@ -353,17 +399,7 @@ class _MetricAdapter(Adapter):
             if self.spread == "difference":
                 a["window"] = window_init(n, self.k, state.coordinate.dtype)
         for k, _, _ in self.blocks:
-            p = state.ham_params[k.id]
-            shared = [int(leaf.size) for leaf in jax.tree_util.tree_leaves(p)
-                      if _is_shared(leaf, k.size)]
-            b = {"params": p,
-                 "log_clip": jnp.full(k.size, math.log(max(_per_coord_size(p, k.size), 1)), float),
-                 "shared_clip": jnp.asarray([math.log(max(m, 1)) for m in shared], float
-                                            ).reshape(len(shared)),
-                 "nonfinite": jnp.zeros((), jnp.int32), "capped": jnp.zeros((), jnp.int32)}
-            if self.ema:
-                b["ema"], b["ema_set"] = p, jnp.zeros((), bool)
-            a["blocks"][k.id] = b
+            a["blocks"][k.id] = _metric_unit_init(state.ham_params[k.id], k.size, self.ema)
         return a
 
     def _spread(self, a, info):
@@ -411,36 +447,17 @@ class _MetricAdapter(Adapter):
         labels = getattr(state, "discrete", None)
         new_ham, blocks = dict(state.ham_params), {}
         for k, step_fn, change_fn in self.blocks:
-            b = dict(a["blocks"][k.id])
+            b = a["blocks"][k.id]
             old = b["params"]
             if geo is None:
                 g, gnorm, shared = step_fn(old, q, labels, score, lr)
+                change = None
             else:
                 g, gnorm, shared = step_fn(old, q, geo[0], geo[1], labels, score, geo[2])
-            params, b["log_clip"], b["shared_clip"], n_bad, applied = _per_unit_clip_step(
-                old, g, gnorm, shared, b["log_clip"], b["shared_clip"], lr, lr,
-                self.clip_frac, k.size)
-            if geo is not None:
-                # Trust region (_geometric.MAX_LOG_STEP), on applied steps only.
-                change = change_fn(old, params, labels, q, geo[0], geo[1])
-                bound = applied & jnp.isfinite(change) & (change > MAX_LOG_STEP)
-                s = jnp.where(bound, MAX_LOG_STEP / jnp.where(bound, change, 1.0), 1.0)
-                shrunk = jax.tree_util.tree_map(lambda x, y: x + s * (y - x), old, params)
-                params = jax.tree_util.tree_map(lambda x, y: jnp.where(bound, x, y),
-                                                shrunk, params)
-                b["capped"] = b["capped"] + bound.astype(jnp.int32)
-            b["nonfinite"] = b["nonfinite"] + n_bad
-            b["params"] = params                  # == old where nothing was applied
-            written = params
-            if self.ema:
-                updated = jax.tree_util.tree_map(
-                    lambda e, x: jnp.where(b["ema_set"], e + lr * (x - e), x), b["ema"], params)
-                b["ema"] = jax.tree_util.tree_map(lambda x, y: jnp.where(applied, x, y),
-                                                  updated, b["ema"])
-                b["ema_set"] = b["ema_set"] | applied
-                if self.ema_warmup:
-                    written = jax.tree_util.tree_map(
-                        lambda e, x: jnp.where(b["ema_set"], e, x), b["ema"], params)
+                change = (lambda new, old=old, change_fn=change_fn:
+                          change_fn(old, new, labels, q, geo[0], geo[1]))
+            b, written = _metric_unit_update(b, old, g, gnorm, shared, lr, self.clip_frac, k.size,
+                                             change, self.ema, self.ema_warmup)
             new_ham[k.id] = written
             blocks[k.id] = b
         a.update(count=count, blocks=blocks)
