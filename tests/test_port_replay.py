@@ -353,3 +353,137 @@ def test_score_mass_port_on_pt_hosts_replays_the_window_and_its_restarts(x64):
         ad = ported._adapt_hosts[k]._adapter_of(Ported)
         got = worst(_score_pairs(stream, replay(ad, stream)))
         assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- learned metric ----------------------------------------------------------------------------- #
+
+def _metric_case(mixin, expr, algo=None, seed=1, pt=False, model=None, learned=("x",)):
+    """A factory-built learned-metric sampler with ``mixin`` as its MetricAdaptation (the legacy
+    reference or the port). ``fuse_adapters=False`` keeps the reference's other (ported) adapters
+    in-chain, so the loop still calls ``_kernel_jit`` and the stream can be captured."""
+    import mimcs.factory.build as B
+    from mimcs.factory import analyze
+    from mimcs.testing import neal_funnel_blocks
+    saved = B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS
+    B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = mixin, saved[1] + (mixin,)
+    try:
+        m = model or neal_funnel_blocks(dim=4, scale=3.0).model
+        spec = analyze(m, blocks=[["v"], ["x"]] if model is None else None)
+        for b in spec.blocks:
+            if tuple(b.names) == tuple(learned):
+                b.kind, b.params = "learned_metric", {"metric": expr}
+        spec.terminate = None
+        spec.algo_kwargs = {**spec.algo_kwargs, "fuse_adapters": False, **(algo or {})}
+        if pt:
+            spec.base = "pt_nuts"
+            spec.tempering_params = {"n_temperatures": 3, "beta_min": 0.5}
+        return spec.build(seed=seed)
+    finally:
+        B.MetricAdaptation, B._PER_TEMPERATURE_ADAPTATIONS = saved
+
+
+def _metric_extract(kid):
+    def ext(s, st):
+        out = {"written": jax.tree.leaves(st.ham_params[kid]),
+               "params": jax.tree.leaves(s._metric_params[kid]),
+               "log_clip": np.asarray(s._metric_log_clip[kid]),
+               "shared_clip": np.asarray(s._metric_shared_clip[kid]),
+               "nonfinite": s._metric_nonfinite.get(kid, 0),
+               "capped": s._metric_capped.get(kid, 0)}
+        if kid in s._metric_ema:
+            out["ema"] = jax.tree.leaves(s._metric_ema[kid])
+        if s._metric_mean_grad is not None:
+            out["mean_grad"] = np.asarray(s._metric_mean_grad)
+        return out
+    return ext
+
+
+def _metric_pairs(stream, out, kid):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"][kid]
+        p = {"written": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.ham_params[kid])]),
+                         np.concatenate([np.ravel(x) for x in o["written"]])),
+             "params": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(b["params"])]),
+                        np.concatenate([np.ravel(x) for x in o["params"]])),
+             "log_clip": (b["log_clip"], o["log_clip"]),
+             "shared_clip": (b["shared_clip"], o["shared_clip"]),
+             "counts": (np.asarray([b["nonfinite"], b["capped"]], float),
+                        np.asarray([o["nonfinite"], o["capped"]], float))}
+        if "ema" in o:
+            p["ema"] = (np.concatenate([np.ravel(x) for x in jax.tree.leaves(b["ema"])]),
+                        np.concatenate([np.ravel(x) for x in o["ema"]]))
+        if "mean_grad" in o:
+            p["mean_grad"] = (a["mean_grad"], o["mean_grad"])
+        pairs.append(p)
+    return pairs
+
+
+def _exprs():
+    from mimcs.hmc.metric_expr import Exp
+    return {
+        "funnel": Exp("v"),
+        "shared": Exp("v", shared_weights=(0,)) + Exp(shared_bias=(0,)),
+    }
+
+
+METRIC_CASES = {
+    "kl": ("funnel", {}),
+    "kl_shared_leaves": ("shared", {}),
+    "ema_warmup": ("funnel", {"mass_ema_warmup": True}),
+    "centred": ("funnel", {"metric_center_grad": True}),
+    "geometric": ("funnel", {"mass_target": "geometric"}),
+    "geometric_split_lag2": ("funnel", {"mass_target": "geometric", "metric_geometric_lag": 2,
+                                        "geometric_metric_point": "split"}),
+    "geometric_marginal_shared": ("shared", {"mass_target": "geometric",
+                                             "geometric_spread": "marginal"}),
+}
+
+
+@pytest.mark.parametrize("case", list(METRIC_CASES))
+def test_metric_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import MetricAdaptation as Ported
+    expr_key, algo = METRIC_CASES[case]
+    expr = _exprs()[expr_key]
+    stream = capture(_metric_case(legacy.MetricAdaptation, expr, algo), 300, _metric_extract("x"))
+    ad = _ported_adapter(_metric_case(Ported, expr, algo), Ported)
+    got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert control["params"] > 1e-6, control
+
+
+def test_metric_port_trust_region_binds_and_replays(x64):
+    """A geometric metric started far from its fixed point (a large initial bias): the trust
+    region binds through the transient, and the port's capped count matches the legacy's."""
+    from mimcs.adaptation import MetricAdaptation as Ported
+    from mimcs.hmc.metric_expr import Exp
+    expr, algo = Exp("v"), {"mass_target": "geometric"}
+
+    def build(mixin):
+        s = _metric_case(mixin, expr, algo, seed=2)
+        hp = dict(s.state.ham_params)
+        hp["x"] = jax.tree.map(lambda w: w + 6.0 if w.ndim == 1 else w, hp["x"])   # bias: M ~ e^6
+        s.state = s.state._replace(ham_params=hp)
+        return s
+
+    ref = build(legacy.MetricAdaptation)
+    stream = capture(ref, 200, _metric_extract("x"))
+    assert stream.out[-1]["capped"] >= 3, "the trust region never bound: vacuous"
+    ad = _ported_adapter(build(Ported), Ported)
+    got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+    assert max(got.values()) <= 1e-10, got
+
+
+def test_metric_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import MetricAdaptation as Ported
+    from mimcs.hmc.metric_expr import Exp
+    ref = _metric_case(legacy.MetricAdaptation, Exp("v"), {"mass_target": "geometric"}, pt=True)
+    streams = capture_hosts(ref, 100, _metric_extract("x"))
+    ported = _metric_case(Ported, Exp("v"), {"mass_target": "geometric"}, pt=True)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
+        assert max(got.values()) <= 1e-10, (k, got)

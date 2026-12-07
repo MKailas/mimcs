@@ -176,6 +176,29 @@ def test_factory_samplers_run_the_ported_mixins_as_adapters():
     assert s._adapter_mode(RobbinsMonroStepSize) == "fused"
 
 
+def test_a_round_two_learned_metric_sampler_fuses_its_whole_adaptation():
+    """bci r2's shape: a learned metric, a diagonal score-mass block, the line-search step size
+    and the classifier termination. With metric, score mass and step size ported, all three run
+    inside the kernel's program; termination (legacy, outermost) stays on the host above them."""
+    from mimcs.adaptation import (ClassifierTermination, LineSearchStepSizeAdaptation,
+                                  MetricAdaptation, ScoreMassAdaptation)
+    from mimcs.factory import analyze
+    from mimcs.hmc.metric_expr import Exp
+    from mimcs.testing import neal_funnel_blocks
+    spec = analyze(neal_funnel_blocks(dim=4, scale=3.0).model, blocks=[["v"], ["x"]])
+    for b in spec.blocks:
+        if b.names == ["x"]:
+            b.kind, b.params = "learned_metric", {"metric": Exp("v")}
+    spec.integrator = "line_search"
+    s = spec.build(seed=0)
+    assert isinstance(s, ClassifierTermination) and isinstance(s, LineSearchStepSizeAdaptation)
+    assert sorted(a.name for a in s._fused()) == ["metric", "score_mass", "step_size"]
+    for cls in (MetricAdaptation, ScoreMassAdaptation, LineSearchStepSizeAdaptation):
+        assert s._adapter_mode(cls) == "fused"
+    s.warmup(30)
+    assert s._program_jit is not None and s._kernel_jit._cache_size() == 0
+
+
 # --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #
 
 class _RungRecorder(Adapter):

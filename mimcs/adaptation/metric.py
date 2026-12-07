@@ -62,9 +62,13 @@ same per-unit clip and EMA, plus the trust region of the constant masses (``MAX_
 step moves ``log M`` by more than 1 nat at the evaluated points (``_trust_region``), because the
 geometric gradient is unbounded on both sides.
 
-The clip thresholds, mean gradient and step counter live on the Python object; only the
-resulting parameters cross into the JAX state. Adaptation runs during warmup only and is
-frozen for sampling. The raw SGD iterate drives warmup.
+The raw iterate, its EMA, the clip thresholds, the mean gradient and the step counter are the state
+of an :class:`~mimcs.samplers.adapters.Adapter` (``_MetricAdapter``: pure JAX, kept beside the
+sampler state, runnable inside the kernel's compiled program, in the run's own precision); only the
+resulting parameters cross into the JAX state. Adaptation runs during warmup only and is frozen for
+sampling. The raw SGD iterate drives warmup. (:class:`_PerUnitClip` is the NumPy form of the same
+clip, kept for :class:`~mimcs.adaptation.ShapedMetricAdaptation`; the frozen legacy mixin is the
+port's replay reference, ``tests/_legacy_adaptation.py``.)
 
 The parameters frozen for sampling are, **by default**, an **exponential moving average** of the
 (already log-linear) metric parameters (``mass_ema``, :mod:`mimcs.adaptation._ema`),
@@ -87,12 +91,11 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from .._host import total_score
 from .._logging import get_logger
-from ..samplers.base import Phase
+from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import ema_options, tree_ema
-from ._geometric import MAX_LOG_STEP, SpreadTracker
+from ._geometric import MAX_LOG_STEP, SpreadTracker, window_init, window_step
 
 log = get_logger(__name__)
 
@@ -294,6 +297,167 @@ class _PerUnitClip:
         return params, n_bad, True
 
 
+def _per_unit_clip_step(params, g, gnorm, shared_norms, log_clip, shared_clip, lr, gain,
+                        clip_frac, block_dim):
+    """:meth:`_PerUnitClip.update` as a pure function: ``(params, log_clip, shared_clip, n_bad,
+    applied)``. Nothing moves when no unit at all was finite."""
+    gn = gnorm
+    thr = jnp.exp(log_clip)
+    s_gn = (jnp.stack(shared_norms) if shared_norms else jnp.zeros((0,), gn.dtype))
+    s_thr = jnp.exp(shared_clip)
+    finite, s_finite = jnp.isfinite(gn), jnp.isfinite(s_gn)
+    n_bad = jnp.sum(~finite) + jnp.sum(~s_finite)
+    applied = jnp.any(finite) | jnp.any(s_finite)
+    scale_j = lr * jnp.where(finite, jnp.minimum(1.0, thr / (gn + 1e-12)), 0.0)
+    s_scale = lr * jnp.where(s_finite, jnp.minimum(1.0, s_thr / (s_gn + 1e-12)), 0.0)
+    p_leaves, treedef = jax.tree_util.tree_flatten(params)
+    g_leaves = jax.tree_util.tree_leaves(g)
+    out, slot = [], 0
+    for w, gw in zip(p_leaves, g_leaves):
+        if _is_shared(w, block_dim):                     # a shared leaf: one scalar step
+            out.append(jnp.where(s_finite[slot], w - s_scale[slot] * gw, w))
+            slot += 1
+        else:
+            shape = (gw.shape[0],) + (1,) * (gw.ndim - 1)
+            out.append(jnp.where(finite.reshape(shape), w - scale_j.reshape(shape) * gw, w))
+    stepped = jax.tree_util.tree_unflatten(treedef, out)
+    exceeded = jnp.where(finite, (gn > thr).astype(thr.dtype), 0.0)
+    new_clip = log_clip + gain * (exceeded - clip_frac)
+    s_exceeded = jnp.where(s_finite, (s_gn > s_thr).astype(thr.dtype), 0.0)
+    new_shared = shared_clip + gain * (s_exceeded - clip_frac)
+    keep = lambda new, old: jax.tree_util.tree_map(lambda x, y: jnp.where(applied, x, y), new, old)
+    return (keep(stepped, params), keep(new_clip, log_clip), keep(new_shared, shared_clip),
+            n_bad.astype(jnp.int32), applied)
+
+
+class _MetricAdapter(Adapter):
+    """Every learned block's KL-SGD (or geometric) step: ``MetricAdaptation``'s legacy hook,
+    operation for operation, over a state pytree. ``blocks``: ``(kinetic, step fn, change fn)``."""
+
+    name = "metric"
+
+    def __init__(self, blocks, *, n0, kappa, clip_frac, center_grad, ema, ema_warmup, track):
+        self.blocks = blocks
+        self.n0, self.kappa, self.clip_frac = n0, kappa, clip_frac
+        self.center_grad, self.ema, self.ema_warmup = center_grad, ema, ema_warmup
+        self.geometric, self.spread, self.k = track.active, track.spread, track.k
+        self.point = track.point
+
+    def init(self, state):
+        n = state.coordinate.shape[0]
+        a = {"count": jnp.zeros((), jnp.int32), "blocks": {}}
+        if self.center_grad:
+            a["mean_grad"] = jnp.zeros(n, float)
+        if self.geometric:
+            a["spread_mean"] = jnp.zeros(n, float)
+            if self.spread == "difference":
+                a["window"] = window_init(n, self.k, state.coordinate.dtype)
+        for k, _, _ in self.blocks:
+            p = state.ham_params[k.id]
+            shared = [int(leaf.size) for leaf in jax.tree_util.tree_leaves(p)
+                      if _is_shared(leaf, k.size)]
+            b = {"params": p,
+                 "log_clip": jnp.full(k.size, math.log(max(_per_coord_size(p, k.size), 1)), float),
+                 "shared_clip": jnp.asarray([math.log(max(m, 1)) for m in shared], float
+                                            ).reshape(len(shared)),
+                 "nonfinite": jnp.zeros((), jnp.int32), "capped": jnp.zeros((), jnp.int32)}
+            if self.ema:
+                b["ema"], b["ema_set"] = p, jnp.zeros((), bool)
+            a["blocks"][k.id] = b
+        return a
+
+    def _spread(self, a, info):
+        """``SpreadTracker.observe`` and ``MetricAdaptation._spread_u``: ``(u, q_new, q_old)``."""
+        src = info.raw
+        if self.spread == "marginal":
+            x = src.coordinate
+            u, q_new, q_old = x, x, x
+        else:
+            start, end = getattr(src, "start", None), getattr(src, "end", None)
+            replaced = getattr(src, "replaced", False)
+            if start is None or end is None:
+                if info.pre is None:
+                    raise RuntimeError(
+                        "geometric metric target: no move to read. A plain sampler hands the "
+                        "adapter the kernel's input (StepInfo.pre); a rung host must pass "
+                        "state.start and state.end")
+                start, end = info.pre.coordinate, src.coordinate
+            a["window"], u, old = window_step(a["window"], start, end, replaced, self.k)
+            q_new, q_old = end, (end if self.point == "new" else old)
+        return u, q_new, q_old
+
+    def step(self, a, state, info):
+        if not self.blocks:
+            return a, state, {}
+        a = dict(a)
+        geo = None
+        if self.geometric:
+            u, q_new, q_old = self._spread(a, info)
+        count = a["count"] + 1
+        lr = (count + self.n0) ** (-self.kappa)
+        score = sum(state.potential_grads.values())             # total potential gradient at q
+        if self.center_grad:
+            # Centre by the score's running mean (E[score] -> 0 at stationarity).
+            delta = score - a["mean_grad"]
+            a["mean_grad"] = a["mean_grad"] + lr * delta
+            score = delta
+        if self.geometric:
+            if self.spread == "marginal" or self.center_grad:
+                centred = u - a["spread_mean"]
+                a["spread_mean"] = a["spread_mean"] + lr * centred
+                u = centred
+            geo = (q_new, q_old, u)
+        q = state.coordinate
+        labels = getattr(state, "discrete", None)
+        new_ham, blocks = dict(state.ham_params), {}
+        for k, step_fn, change_fn in self.blocks:
+            b = dict(a["blocks"][k.id])
+            old = b["params"]
+            if geo is None:
+                g, gnorm, shared = step_fn(old, q, labels, score, lr)
+            else:
+                g, gnorm, shared = step_fn(old, q, geo[0], geo[1], labels, score, geo[2])
+            params, b["log_clip"], b["shared_clip"], n_bad, applied = _per_unit_clip_step(
+                old, g, gnorm, shared, b["log_clip"], b["shared_clip"], lr, lr,
+                self.clip_frac, k.size)
+            if geo is not None:
+                # Trust region (_geometric.MAX_LOG_STEP), on applied steps only.
+                change = change_fn(old, params, labels, q, geo[0], geo[1])
+                bound = applied & jnp.isfinite(change) & (change > MAX_LOG_STEP)
+                s = jnp.where(bound, MAX_LOG_STEP / jnp.where(bound, change, 1.0), 1.0)
+                shrunk = jax.tree_util.tree_map(lambda x, y: x + s * (y - x), old, params)
+                params = jax.tree_util.tree_map(lambda x, y: jnp.where(bound, x, y),
+                                                shrunk, params)
+                b["capped"] = b["capped"] + bound.astype(jnp.int32)
+            b["nonfinite"] = b["nonfinite"] + n_bad
+            b["params"] = params                  # == old where nothing was applied
+            written = params
+            if self.ema:
+                updated = jax.tree_util.tree_map(
+                    lambda e, x: jnp.where(b["ema_set"], e + lr * (x - e), x), b["ema"], params)
+                b["ema"] = jax.tree_util.tree_map(lambda x, y: jnp.where(applied, x, y),
+                                                  updated, b["ema"])
+                b["ema_set"] = b["ema_set"] | applied
+                if self.ema_warmup:
+                    written = jax.tree_util.tree_map(
+                        lambda e, x: jnp.where(b["ema_set"], e, x), b["ema"], params)
+            new_ham[k.id] = written
+            blocks[k.id] = b
+        a.update(count=count, blocks=blocks)
+        return a, state._replace(ham_params=new_ham), {}
+
+    def finalize(self, a, state):
+        if not self.ema or not self.blocks:
+            return state
+        hp = dict(state.ham_params)
+        for k, _, _ in self.blocks:
+            b = a["blocks"][k.id]
+            hp[k.id] = jax.tree_util.tree_map(lambda e, x: jnp.where(b["ema_set"], e, x),
+                                              b["ema"], hp[k.id])
+        return state._replace(ham_params=hp)
+
+
+@adapter_mixin(lambda owner: owner._make_metric_adapter())
 class MetricAdaptation:
     """Mixin: SGD-adapt the kinetic's learned diagonal-metric parameters during warmup."""
 
@@ -306,46 +470,21 @@ class MetricAdaptation:
         # the raw last iterate is unsafe to sample with) / also driving warmup (off).
         # ShapedMetricAdaptation reads the same keys with the same defaults.
         self._metric_ema_on, self._metric_ema_warmup = ema_options(kwargs, sample_default=True)
-        self._metric_count = 0
-        self._metric_clips: dict = {}                  # _PerUnitClip per block id
-        self._metric_log_clip: dict[str, float] = {}   # running log-quantile per block id (view)
-        self._metric_shared_clip: dict = {}            # ditto, one per shared leaf, per block id
-        self._metric_mean_grad = None                  # running mean of the score (centring)
-        self._metric_step_fns: dict = {}               # jitted grad step per block id
-        self._metric_params: dict = {}                 # raw SGD iterate per block id (Python-side)
-        self._metric_ema: dict = {}                    # EMA of the params per block id (mass_ema)
-        self._metric_nonfinite: dict = {}              # skipped (non-finite) updates per block id
         # The fitted target (``mass_target``, as for the constant masses): the score's KL, or the
-        # geometric mean with the spread of the kernel's moves (:mod:`._geometric`). The spread's
-        # window keeps start coordinates, so the spread term is evaluated at both endpoints.
+        # geometric mean with the spread of the kernel's moves (:mod:`._geometric`). The tracker
+        # only parses and validates the options; the window is adapter state.
         self._metric_track = SpreadTracker(kwargs, learned=True)
-        self._metric_spread_mean = None                # running mean of u (centring)
-        self._metric_change_fns: dict = {}             # jitted log-M change per block id
-        self._metric_capped: dict = {}                 # trust-region binds per block id
         super()._init_hooks(**kwargs)
-
-    def metric_nonfinite_count(self, block_id: str | None = None) -> int:
-        """How many (iteration, coordinate) pairs were skipped because that coordinate's KL-loss
-        gradient was not finite --- the clip is now per coordinate (see the module docstring), so
-        this counts individual coordinate-skips, not whole-block-step skips: one warmup iteration
-        with 5 pathological coordinates out of 2000 adds 5, not 1.
-
-        Non-zero means some coordinate's metric evaluated to ``inf``/``nan`` --- almost always a
-        pathological *initial* metric (e.g. a regression fit whose ``exp`` overflows), since the
-        guard keeps every coordinate's parameters finite thereafter. A persistently rising count
-        says (some of) the metric never became usable, not that the guard is working."""
-        if block_id is not None:
-            return int(self._metric_nonfinite.get(block_id, 0))
-        return int(sum(self._metric_nonfinite.values()))
 
     def _learned_blocks(self):
         return [k for k in self.kinetics if getattr(k, "is_learned", False)]
 
     def _make_step(self, block):
-        """A jitted step for one learned block: the KL-loss gradient, the per-coordinate gradient
-        norm, and one norm per **shared** leaf (see :func:`_make_kl_step`). Under the geometric
-        target the loss is :meth:`~mimcs.hmc.block_riemannian.LearnedDiagonalBlock.geometric_loss`
-        with the same gradient bookkeeping."""
+        """The KL-loss gradient step for one learned block: the gradient, the per-coordinate
+        gradient norm, and one norm per **shared** leaf (see :func:`_make_kl_step`). Under the
+        geometric target the loss is
+        :meth:`~mimcs.hmc.block_riemannian.LearnedDiagonalBlock.geometric_loss` with the same
+        gradient bookkeeping."""
         if self._metric_track.active:
             c = self._metric_track.c
             return _make_geometric_step(
@@ -354,131 +493,77 @@ class MetricAdaptation:
         return _make_kl_step(
             lambda p, q, labels, score, lr: block.metric_loss(p, q, labels, score), block.size)
 
-    def _preprocess_hooks(self, state):
-        state = super()._preprocess_hooks(state)
-        self._metric_track.capture(state)
-        return state
+    def _make_metric_adapter(self) -> _MetricAdapter:
+        blocks = []
+        for k in self._learned_blocks():
+            change = (_make_log_change(lambda p, x, lab, k=k: k._log_mass(x, lab, p))
+                      if self._metric_track.active else None)
+            blocks.append((k, self._make_step(k), change))
+            log.debug("learned-metric adaptation on block %r (%d coordinate(s))", k.id, k.size)
+        return _MetricAdapter(
+            blocks, n0=self._metric_n0, kappa=self._metric_kappa,
+            clip_frac=self._metric_clip_frac, center_grad=self._metric_center_grad,
+            ema=self._metric_ema_on, ema_warmup=self._metric_ema_warmup, track=self._metric_track)
 
-    def _spread_u(self, spread, lr):
-        """The spread vector the loss sees: centred by its running mean for the marginal spread
-        (that *is* the covariance) or under ``metric_center_grad`` (as the score is)."""
-        u = spread.u
-        if self._metric_track.spread == "marginal" or self._metric_center_grad:
-            if self._metric_spread_mean is None:
-                self._metric_spread_mean = np.zeros_like(u)
-            centred = u - self._metric_spread_mean
-            self._metric_spread_mean += lr * centred
-            u = centred
-        return jnp.asarray(u)
+    # --- accessors over the adapter state (host copies) ---
 
-    def _postprocess_hooks(self, state):
-        # The spread is read off the kernel's own output, before any other hook can change it.
-        spread = (self._metric_track.observe(state)
-                  if self._metric_track.active and self._phase is Phase.WARMUP else None)
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-        blocks = self._learned_blocks()
-        if not blocks:
-            return state
+    def _metric_blocks_state(self) -> dict:
+        a = self.adaptation_state("metric")
+        return {} if a is None else a["blocks"]
 
-        self._metric_count += 1
-        lr = rm_gain(self._metric_count, self._metric_n0, self._metric_kappa)
-        score = total_score(self, state)               # total potential gradient at q
+    @property
+    def _metric_count(self) -> int:
+        a = self.adaptation_state("metric")
+        return 0 if a is None else int(a["count"])
 
-        # Centre the score by its running mean (E[score] -> 0 at stationarity) so the metric
-        # fits the gradient covariance rather than its second moment.
-        if self._metric_center_grad:
-            score_np = np.asarray(score, dtype=float)
-            if self._metric_mean_grad is None:
-                self._metric_mean_grad = np.zeros_like(score_np)
-            delta = score_np - self._metric_mean_grad
-            score = jnp.asarray(delta)
-            self._metric_mean_grad += lr * delta          # SA running mean
+    @property
+    def _metric_params(self) -> dict:
+        """The raw SGD iterate per block."""
+        return {kid: b["params"] for kid, b in self._metric_blocks_state().items()}
 
-        q = state.coordinate
-        # The labels are the *current* draw's and consistent with the score: the Gibbs sweep runs
-        # inside `kernel`, and `BaseHMC._after_discrete` re-seeds `potential_grads` under the new
-        # labels before this hook sees them --- so (q, labels, score) is a coherent triple.
-        labels = getattr(state, "discrete", None)
-        lr_j = jnp.asarray(lr, float)
-        geo = None
-        if spread is not None:
-            geo = (jnp.asarray(spread.q_new), jnp.asarray(spread.q_old), self._spread_u(spread, lr))
-        new_ham = dict(state.ham_params)
-        for k in blocks:
-            if k.id not in self._metric_clips:
-                clip = _PerUnitClip(state.ham_params[k.id], k.size)
-                self._metric_clips[k.id] = clip
-                self._metric_log_clip[k.id] = clip.log_clip
-                self._metric_shared_clip[k.id] = clip.shared_clip
-                self._metric_step_fns[k.id] = self._make_step(k)
-                self._metric_params[k.id] = state.ham_params[k.id]   # seed the raw iterate
-                log.debug("learned-metric adaptation started on block %r (%d coordinate(s), "
-                          "%d parameter(s)/coordinate, per-coordinate clip threshold init "
-                          "log %d%s)", k.id, k.size, clip.p, max(clip.p, 1),
-                          f", plus {len(clip.shared_sizes)} shared leaf/leaves "
-                          f"{clip.shared_sizes}" if clip.shared_sizes else "")
-            clip = self._metric_clips[k.id]
+    @property
+    def _metric_ema(self) -> dict:
+        """The EMA per block, for the blocks that have one (``mass_ema``)."""
+        return {kid: b["ema"] for kid, b in self._metric_blocks_state().items()
+                if "ema" in b and bool(b["ema_set"])}
 
-            # SGD advances the raw iterate (kept Python-side so Polyak averaging of the *written*
-            # params does not feed back into the descent).
-            params = self._metric_params[k.id]
-            if geo is None:
-                g, gnorm, shared_norms = self._metric_step_fns[k.id](params, q, labels, score, lr_j)
-            else:
-                g, gnorm, shared_norms = self._metric_step_fns[k.id](params, q, geo[0], geo[1],
-                                                                    labels, score, geo[2])
-            gain = rm_gain(self._metric_count, self._metric_n0, self._metric_kappa)
-            old = params
-            params, n_bad, applied = clip.update(params, g, gnorm, shared_norms, lr, gain,
-                                                 self._metric_clip_frac)
-            if geo is not None and applied:
-                # Trust region (_geometric.MAX_LOG_STEP): the geometric gradient is unbounded on
-                # both sides, and through a far-from-mode transient the clip threshold climbs.
-                if k.id not in self._metric_change_fns:
-                    self._metric_change_fns[k.id] = _make_log_change(
-                        lambda p, x, lab, k=k: k._log_mass(x, lab, p))
-                change = self._metric_change_fns[k.id](old, params, labels, q, geo[0], geo[1])
-                params, bound = _trust_region(old, params, change)
-                if bound:
-                    self._metric_capped[k.id] = self._metric_capped.get(k.id, 0) + 1
-            self._metric_log_clip[k.id] = clip.log_clip
-            self._metric_shared_clip[k.id] = clip.shared_clip
-            # `metric_nonfinite_count`'s "(iteration, coordinate)" contract is about the
-            # per-coordinate units; a shared leaf's skip counts as one (see `_PerUnitClip`).
-            if n_bad:
-                self._metric_nonfinite[k.id] = self._metric_nonfinite.get(k.id, 0) + n_bad
-                log.debug("learned metric %r: skipped %d non-finite KL-gradient unit(s) "
-                          "at warmup iteration %d (%d skipped so far); those units' "
-                          "metric evaluated to inf/nan", k.id, n_bad, self._metric_count,
-                          self._metric_nonfinite[k.id])
-            if not applied:
-                new_ham[k.id] = (self._metric_ema.get(k.id, params) if self._metric_ema_warmup
-                                 else params)
-                continue
-            self._metric_params[k.id] = params
-            if self._metric_ema_on:
-                self._metric_ema[k.id] = (params if k.id not in self._metric_ema else
-                                          tree_ema(self._metric_ema[k.id], params, lr))
-            # warmup uses the raw iterate, unless mass_ema_warmup: then the EMA drives it.
-            new_ham[k.id] = self._metric_ema[k.id] if self._metric_ema_warmup else params
+    @property
+    def _metric_capped(self) -> dict:
+        """Trust-region binds per block (geometric target)."""
+        return {kid: int(b["capped"]) for kid, b in self._metric_blocks_state().items()
+                if int(b["capped"])}
 
-        return state._replace(ham_params=new_ham)
+    @property
+    def _metric_mean_grad(self):
+        a = self.adaptation_state("metric")
+        return None if a is None else a.get("mean_grad")
 
-    def _finalize_hooks(self, state):
-        """Freeze the EMA of the metric parameters for sampling, under ``mass_ema``."""
-        state = super()._finalize_hooks(state)
-        if self._metric_ema_on and self._metric_ema:
-            state = state._replace(ham_params={**state.ham_params, **self._metric_ema})
-            log.debug("froze the EMA metric of block(s) %s after %d update(s)",
-                      sorted(self._metric_ema), self._metric_count)
+    def metric_nonfinite_count(self, block_id: str | None = None) -> int:
+        """How many (iteration, coordinate) pairs were skipped because that coordinate's KL-loss
+        gradient was not finite --- the clip is per coordinate (see the module docstring), so this
+        counts individual coordinate-skips, not whole-block-step skips: one warmup iteration with
+        5 pathological coordinates out of 2000 adds 5, not 1 (a shared leaf's skip counts once).
+
+        Non-zero means some coordinate's metric evaluated to ``inf``/``nan`` --- almost always a
+        pathological *initial* metric (e.g. a regression fit whose ``exp`` overflows), since the
+        guard keeps every coordinate's parameters finite thereafter. A persistently rising count
+        says (some of) the metric never became usable, not that the guard is working."""
+        blocks = self._metric_blocks_state()
+        if block_id is not None:
+            b = blocks.get(block_id)
+            return 0 if b is None else int(b["nonfinite"])
+        return int(sum(int(b["nonfinite"]) for b in blocks.values()))
+
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
         skipped = self.metric_nonfinite_count()
         if skipped:
+            per_block = {kid: int(b["nonfinite"]) for kid, b in self._metric_blocks_state().items()}
             log.warning(
                 "learned metric: %d adaptation step(s) over %d warmup iteration(s) were skipped "
                 "for a non-finite KL gradient (per block: %s). The metric evaluated to inf/nan "
                 "there --- usually a pathological initial fit; a count that kept rising means it "
-                "never became usable.", skipped, self._metric_count,
-                dict(self._metric_nonfinite))
-        return state
+                "never became usable.", skipped, self._metric_count, per_block)
+        if self._metric_ema_on and self._metric_ema:
+            log.debug("the EMA metric of block(s) %s, after %d update(s), is frozen for sampling",
+                      sorted(self._metric_ema), self._metric_count)
