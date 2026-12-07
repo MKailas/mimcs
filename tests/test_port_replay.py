@@ -612,3 +612,102 @@ def test_unit_vector_port_replays_the_legacy_adaptation(which, x64):
     ad.target_frac += 0.05
     control = worst(_uv_pairs(stream, replay(ad, stream), idx))
     assert control["hyper"] > 1e-6 and control["coordinate"] > 1e-6, control
+
+
+# --- round 2: low-rank mass --------------------------------------------------------------------- #
+
+def _gauss8():
+    """An 8-d Gaussian with two strong directions (rank-2 structure for the tracker to find)."""
+    rng = np.random.default_rng(5)
+    v1, v2 = rng.standard_normal(8), rng.standard_normal(8)
+    C = np.diag(np.linspace(0.5, 2.0, 8)) + 4 * np.outer(v1, v1) / 8 + 2 * np.outer(v2, v2) / 8
+    P = jnp.asarray(np.linalg.inv(C))
+    return Model([EuclideanParameter("x", (8,))], {"lp": lambda p: -0.5 * p["x"] @ P @ p["x"]})
+
+
+LOWRANK_CASES = {
+    "held_basis": dict(),
+    "sanger": dict(lowrank_tracker="sanger"),
+    "geometric": dict(mass_target="geometric"),
+    "geometric_marginal": dict(mass_target="geometric", geometric_spread="marginal"),
+    "ema": dict(mass_ema=True),
+    "ema_warmup": dict(mass_ema_warmup=True),
+}
+
+
+def _lowrank_case(mixin, opts, seed=1):
+    from mimcs.hmc import LowRankQuadraticKinetic
+    m = _gauss8()
+    cls = make_sampler_class(mixin, NUTS)
+    return cls(m, init_position=np.zeros(8), seed=seed, step_size=0.3,
+               kinetics=[LowRankQuadraticKinetic(id="T", rank=2)], lowrank_min_samples=30,
+               lowrank_block=20, **opts)
+
+
+def _lowrank_extract(s, st):
+    b = s._lr_blocks["T"]
+    D, V = st.ham_params["T"]
+    out = {"D": D, "VtV": np.asarray(V).T @ np.asarray(V), "log_D": np.array(b.log_D),
+           "log_clip": float(b.log_clip), "lam": np.array(b._tracker.lam),
+           "WWt": np.asarray(b._tracker.W) @ np.asarray(b._tracker.W).T}
+    if getattr(b._tracker, "lam_aux", None) is not None:
+        out["lam_aux"] = np.array(b._tracker.lam_aux)
+    if b._ema is not None and b._ema.value() is not None:
+        out["ema"] = np.array(b._ema.value())
+    return out
+
+
+def _lowrank_pairs(stream, out, ad):
+    (kid, _, _, tracker), = ad.blocks
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"][kid]
+        D, V = st.ham_params[kid]
+        W = np.asarray(b["tracker"]["W"])
+        p = {"D": (D, o["D"]), "VtV": (np.asarray(V).T @ np.asarray(V), o["VtV"]),
+             "log_D": (b["log_D"], o["log_D"]), "log_clip": (b["log_clip"], o["log_clip"]),
+             "lam": (b["tracker"]["lam"], o["lam"]), "WWt": (W @ W.T, o["WWt"])}
+        if "lam_aux" in o:
+            p["lam_aux"] = (b["tracker"]["lam_aux"], o["lam_aux"])
+        if "ema" in o:
+            p["ema"] = (np.exp(b["ema"]), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(LOWRANK_CASES))
+def test_lowrank_port_replays_the_legacy_adaptation(case, x64):
+    """Sign-free comparisons for the directions (``V^T V``, ``W W^T``): a QR may flip a column's
+    sign without changing the mass. 300 iterations: burn-in 30, then the held basis's init QR
+    (4 scores) and ~13 block ends."""
+    from mimcs.adaptation import LowRankAdaptation as Ported
+    opts = LOWRANK_CASES[case]
+    stream = capture(_lowrank_case(legacy.LowRankAdaptation, opts), 300, _lowrank_extract)
+    ad = _ported_adapter(_lowrank_case(Ported, opts), Ported)
+    got = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+    assert control["D"] > 1e-6, control
+
+
+def test_lowrank_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import LowRankAdaptation as Ported
+    from mimcs.hmc import LowRankQuadraticKinetic
+    from mimcs.pt import parallel_tempering
+
+    def pt(mixin):
+        return parallel_tempering(_gauss8(), n_temperatures=3, seed=4, beta_min=0.3,
+                                  kinetics=[LowRankQuadraticKinetic(id="T", rank=2)],
+                                  adapt_mixins=(mixin,), mass_target="geometric",
+                                  lowrank_min_samples=20, lowrank_block=15)
+
+    ref = pt(legacy.LowRankAdaptation)
+    streams = capture_hosts(ref, 120, _lowrank_extract)
+    assert sum(bool(r.replaced) for st in streams for r in st.raw) >= 3, "no swaps: vacuous"
+    ported = pt(Ported)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_lowrank_pairs(stream, replay(ad, stream), ad))
+        assert max(got.values()) <= 1e-10, (k, got)
