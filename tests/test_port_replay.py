@@ -821,3 +821,43 @@ def test_shaped_port_on_pt_hosts_replays_every_rung(x64):
         ad = ported._adapt_hosts[k]._adapter_of(Ported)
         got = worst(_shaped_pairs(stream, replay(ad, stream)))
         assert max(got.values()) <= 1e-10, (k, got)
+
+
+@pytest.mark.parametrize("case", ["lowrank:held_basis", "lowrank:geometric", "shaped:dense",
+                                  "shaped:lowrank_held_basis", "unit_vector:vmf"])
+def test_round_two_float32_adaptation_tracks_the_float64_reference(case, x64):
+    """Round 2 at float32 against the float64 legacy reference (300 iterations). Measured over
+    600: D / diag / chart / pole <= 3e-6; the tracker-built low-rank parts (V^T V, the shaped
+    A) <= 1.1e-5 --- an eigen-tracker's directions are the f32-softest quantity here."""
+    from _replay import to_f32
+    from mimcs.adaptation import (LowRankAdaptation, ShapedMetricAdaptation,
+                                  UnitVectorCenteringAdaptation)
+    from mimcs.testing import von_mises_fisher
+    kind, name = case.split(":")
+    if kind == "lowrank":
+        opts = LOWRANK_CASES[name]
+        stream = capture(_lowrank_case(legacy.LowRankAdaptation, opts), 300, _lowrank_extract)
+        ad = _ported_adapter(_lowrank_case(LowRankAdaptation, opts), LowRankAdaptation)
+        pairs = lambda out: _lowrank_pairs(stream, out, ad)
+        bounds = {"D": 1e-5, "VtV": 1e-4}
+    elif kind == "shaped":
+        ek, shape, algo = SHAPED_CASES[name]
+        expr = _shaped_exprs()[ek]
+        stream = capture(_shaped_case(legacy.ShapedMetricAdaptation, expr, shape, algo), 300,
+                         _shaped_extract)
+        ad = _ported_adapter(_shaped_case(ShapedMetricAdaptation, expr, shape, algo),
+                             ShapedMetricAdaptation)
+        pairs = lambda out: _shaped_pairs(stream, out)
+        bounds = {"diag": 1e-5, "A": 1e-4}
+    else:
+        prob = von_mises_fisher(kappa=5.0)
+        ref = _uv_case(legacy.UnitVectorCenteringAdaptation, prob)
+        idx = [i for i, _, _, _ in ref._uv_params]
+        stream = capture(ref, 300, _uv_extract)
+        ad = _ported_adapter(_uv_case(UnitVectorCenteringAdaptation, prob),
+                             UnitVectorCenteringAdaptation)
+        pairs = lambda out: _uv_pairs(stream, out, idx)
+        bounds = {"hyper": 1e-5, "coordinate": 1e-5, f"pole{idx[0]}": 1e-5}
+    config.enable_x64(False)
+    got = worst(pairs(replay(ad, stream, cast=to_f32)))
+    assert all(got[k] <= b for k, b in bounds.items()), got
