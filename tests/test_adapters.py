@@ -164,14 +164,16 @@ def test_the_decorator_refuses_a_mixin_that_writes_its_own_postprocess_hook():
 
 def test_factory_samplers_run_the_ported_mixins_as_adapters():
     """The running record of Stage 2 point 3: which in-tree mixins are ported, and how the
-    factory's default sampler runs them. Each port updates this test. The step size sits above the
-    (still legacy) score mass, so it runs in-chain, exactly after it."""
-    from mimcs.adaptation import RobbinsMonroStepSize
+    factory's default sampler runs them. Each port updates this test. With the step size and the
+    score mass ported and nothing legacy below them (termination sits above), both are fused into
+    the kernel's program."""
+    from mimcs.adaptation import RobbinsMonroStepSize, ScoreMassAdaptation
     from mimcs.factory import analyze
     from mimcs.testing import correlated_gaussian
     s = analyze(correlated_gaussian().model).build(seed=0)
-    assert [a.name for a in s._adapters()] == ["step_size"]
-    assert s._adapter_mode(RobbinsMonroStepSize) == "in_chain"
+    assert [a.name for a in s._adapters()] == ["score_mass", "step_size"]
+    assert s._adapter_mode(ScoreMassAdaptation) == "fused"
+    assert s._adapter_mode(RobbinsMonroStepSize) == "fused"
 
 
 # --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #

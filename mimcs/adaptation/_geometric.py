@@ -168,3 +168,26 @@ class SpreadTracker:
         # ``q_old`` is where a learned metric evaluates the spread's older half; under
         # ``geometric_metric_point="new"`` both halves sit at the newest coordinate.
         return Spread(u, end, end if self.point == "new" else old)
+
+
+# --- the window in JAX (for the ported adapters) ----------------------------------------------- #
+
+def window_init(n: int, k: int, dtype=None) -> dict:
+    """:class:`SpreadTracker`'s window as adapter state: the last ``k`` start coordinates in a
+    ``(k, n)`` shift register (newest last) and how many of them are filled."""
+    import jax.numpy as jnp
+    return {"starts": jnp.zeros((k, n), dtype if dtype is not None else float),
+            "fill": jnp.zeros((), jnp.int32)}
+
+
+def window_step(w: dict, start, end, replaced, k: int):
+    """One :meth:`SpreadTracker.observe` on the window: append ``start`` (dropping the oldest past
+    ``k``), ``u = end - oldest``, and empty the window when ``replaced`` (a PT swap gave the rung a
+    new replica). Returns ``(window, u, oldest)``."""
+    import jax.numpy as jnp
+    starts = jnp.concatenate([w["starts"][1:], jnp.asarray(start, w["starts"].dtype)[None]])
+    fill = jnp.minimum(w["fill"] + 1, k)
+    old = starts[k - fill]
+    u = end - old
+    fill = jnp.where(jnp.asarray(replaced), 0, fill).astype(jnp.int32)
+    return {"starts": starts, "fill": fill}, u, old

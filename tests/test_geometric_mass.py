@@ -227,7 +227,8 @@ def test_the_move_is_the_kernels_own_displacement():
     s.warmup(1)
     x1 = np.asarray(s.state.coordinate)
     assert not np.allclose(x0, x1)
-    np.testing.assert_array_equal(np.asarray(s._sm_track.pre), x0)
+    # (the kernel's input reaches the adapter as StepInfo.pre; the spread mean below is built from
+    # it, so it is checked through that)
     (block,) = s._sm_blocks.values()
     np.testing.assert_allclose(block.mean_spread, rm_gain(1, 5.0, 0.75) * (x1 - x0), rtol=1e-6)
 
@@ -485,7 +486,8 @@ def test_a_rung_lag_sums_its_own_replicas_pre_swap_moves():
     for k, host in enumerate(s._adapt_hosts):
         last = max([t for t in range(40) if replaced[t, k]], default=-1)
         expected = moves[last + 1:][-16:]
-        window = host._sm_track._starts
+        w = host.adaptation_state("score_mass")["window"]       # the adapter's shift register
+        window = list(np.asarray(w["starts"])[16 - int(w["fill"]):])
         assert len(window) == len(expected)
         if expected:     # the window's displacement = the sum of this replica's own moves
             end = np.asarray(s._rung_endpoints(s.state, 2)[1][k], float)

@@ -243,3 +243,113 @@ def test_discrete_random_walk_port_replays_the_legacy_adaptation(x64):
     ad.kappa += 0.01
     control = worst(pairs(ad))
     assert control["a"] > 1e-6, control
+
+
+# --- score mass --------------------------------------------------------------------------------- #
+
+def _gauss4():
+    """A 4-d Gaussian with scales 0.5-3 and correlations up to 0.6 (d > 2, so the dense
+    multiplicative step takes its QR path)."""
+    sd = np.array([0.5, 1.0, 2.0, 3.0])
+    R = np.array([[1, .6, .2, 0], [.6, 1, .3, .1], [.2, .3, 1, -.4], [0, .1, -.4, 1]])
+    P = jnp.asarray(np.linalg.inv(sd[:, None] * R * sd[None, :]))
+    return Model([EuclideanParameter("x", (4,))], {"lp": lambda p: -0.5 * p["x"] @ P @ p["x"]})
+
+
+SCORE_CASES = {
+    "diagonal": dict(),
+    "dense_cholesky": dict(metric="dense"),
+    "dense_multiplicative": dict(metric="dense", score_mass_dense_step="multiplicative"),
+    "geometric_diagonal": dict(mass_target="geometric"),
+    "geometric_dense": dict(metric="dense", mass_target="geometric"),
+    "geometric_marginal": dict(mass_target="geometric", geometric_spread="marginal"),
+    "ema_diagonal": dict(mass_ema=True),
+    "ema_warmup_dense": dict(metric="dense", mass_ema_warmup=True),
+    "lr_1_over_d_uncentred": dict(score_mass_lr_const="1/d", score_mass_center_grad=False),
+}
+
+_BLOCK_FIELDS = ("log_mass", "K", "S", "K_logdiag", "mean_grad", "mean_spread", "log_clip")
+
+
+def _score_case(mixin, opts, seed=1):
+    m = _gauss4()
+    cls = make_sampler_class(mixin, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.4, **opts)
+
+
+def _score_extract(s, st):
+    b = s._sm_blocks["T"]
+    out = {"written": st.ham_params["T"]}
+    for f in _BLOCK_FIELDS:
+        if hasattr(b, f):
+            out[f] = np.asarray(getattr(b, f))
+    if b.ema is not None:
+        out["ema"] = b.ema.value()
+    return out
+
+
+def _score_pairs(stream, out):
+    from mimcs.adaptation.score_mass import _from_log_j
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"]["T"]
+        p = {"written": (st.ham_params["T"], o["written"])}
+        for f in _BLOCK_FIELDS:
+            if f in o and f in b:
+                p[f] = (b[f], o[f])
+        if "ema" in o:
+            dense = np.ndim(b["ema"]) == 2
+            p["ema"] = (np.asarray(_from_log_j(b["ema"], dense)), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(SCORE_CASES))
+def test_score_mass_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    opts = SCORE_CASES[case]
+    stream = capture(_score_case(legacy.ScoreMassAdaptation, opts), 400, _score_extract)
+    ad = _ported_adapter(_score_case(Ported, opts), Ported)
+    got = worst(_score_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_score_pairs(stream, replay(ad, stream)))
+    assert control["written"] > 1e-6, control
+
+
+def test_score_mass_port_records_the_clip_and_trust_region(x64):
+    """The clip statistics (median, min, max per iteration) and the trust region's capped flags
+    are records; the legacy kept them as lists on the block."""
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    opts = SCORE_CASES["geometric_diagonal"]
+    ref = _score_case(legacy.ScoreMassAdaptation, opts)
+    stream = capture(ref, 400, _score_extract)
+    ad = _ported_adapter(_score_case(Ported, opts), Ported)
+    out = replay(ad, stream)
+    stats = np.stack([rec["T/clip"] for _, _, rec in out])
+    assert rel(stats, np.asarray(ref._sm_blocks["T"].log_clip_stats)) <= 1e-10
+    capped = [i + 1 for i, (_, _, rec) in enumerate(out) if rec["T/capped"]]
+    assert capped == ref._sm_blocks["T"].capped
+
+
+def test_score_mass_port_on_pt_hosts_replays_the_window_and_its_restarts(x64):
+    """Under PT a rung host hands the adapter its own start/end and `replaced`; the window
+    restarts on a swap. Every host's stream replays against the legacy per-rung mixin."""
+    from _replay import capture_hosts
+    from mimcs.adaptation import ScoreMassAdaptation as Ported
+    from mimcs.pt import parallel_tempering
+    from mimcs.testing import correlated_gaussian
+
+    def pt(mixin):
+        return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=4,
+                                  beta_min=0.3, adapt_mixins=(mixin,), mass_target="geometric",
+                                  geometric_lag=3)
+
+    ref = pt(legacy.ScoreMassAdaptation)
+    streams = capture_hosts(ref, 120, _score_extract)
+    assert sum(bool(r.replaced) for st in streams for r in st.raw) >= 3, "no swaps: vacuous"
+    ported = pt(Ported)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_score_pairs(stream, replay(ad, stream)))
+        assert max(got.values()) <= 1e-10, (k, got)
