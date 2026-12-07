@@ -37,17 +37,19 @@ from .._host import HostCache
 from .._logging import fmt, get_logger
 from ..rng import RNGBuffer, make_rng_draw_class, zero_draw
 from ._phase import Phase
-from .adapters import AdapterRunner
+from .adapters import AdapterRunner, StepInfo, is_adapter_hook
 
 log = get_logger(__name__)
 
 
 class _StepCtx(NamedTuple):
     """One iteration, as the loop saw it: the kernel's input and raw output (what an adapter's
-    :class:`~mimcs.samplers.adapters.StepInfo` reports)."""
+    :class:`~mimcs.samplers.adapters.StepInfo` reports), and --- when fused adapters ran in the
+    program --- the state they adapted, which the bottom of the postprocess chain substitutes."""
 
     pre: Any
     raw: Any
+    adapted: Any = None
 
 
 #: Format a logged quantity for a message. Re-exported under the old private name because these
@@ -147,6 +149,10 @@ class BaseSampler(AdapterRunner):
         self._step_ctx = None
         self._chain_entry = None
         self._adapter_pending: dict = {}
+        # Fuse eligible adapters into one compiled program with the kernel (False: run every
+        # adapter in-chain, one jit each --- a debugging and oracle switch).
+        self._fuse_adapters = bool(kwargs.get("fuse_adapters", True))
+        self._program_jit = None
         # Save the (already-computed) total score of each retained sample, so a later factory
         # call need not recompute it. On by default: the memory is usually cheaper than the
         # recompute, and gradient-free algorithms simply have nothing to save.
@@ -227,7 +233,19 @@ class BaseSampler(AdapterRunner):
         return state
 
     def _postprocess_hooks(self, state):
-        return state
+        """Terminal: the deepest place in the chain's work order, which is where the fused
+        adapters' work belongs (``mimcs.samplers.adapters``). The chain is entered with the kernel's
+        raw output, so every legacy hook's pre-``super()`` read sees it; here the state the program
+        adapted takes its place, before any legacy hook's own work."""
+        ctx = self._step_ctx
+        if ctx is None or ctx.adapted is None:
+            return state
+        if state is not ctx.raw:
+            raise RuntimeError(
+                "a postprocess hook changed the state before calling super(); the fused "
+                "adapters' work would be lost (hooks must call super() first, as documented in "
+                "docs/design/02)")
+        return ctx.adapted
 
     def _host_prefetch(self, state) -> list:
         """Cooperative: the device arrays this iteration's ``postprocess`` will read on the host,
@@ -413,6 +431,64 @@ class BaseSampler(AdapterRunner):
         discrete = state.discrete if self.summary_model.discrete_dim else None
         return state.sample, discrete, key
 
+    # --- fused adapters (mimcs.samplers.adapters) ---
+
+    def _adapter_mode(self, cls) -> str:
+        """Fused if no legacy postprocess hook lies below ``cls`` in the MRO (its work then
+        precedes every legacy hook's anyway), else in-chain. Decided once per class."""
+        return _adapter_modes(type(self), self._fuse_adapters).get(cls, "in_chain")
+
+    def _fused(self) -> list:
+        """The fused adapters, in work order (base-first)."""
+        fused = self.__dict__.get("_fused_list")
+        if fused is None:
+            modes = _adapter_modes(type(self), self._fuse_adapters)
+            fused = [self._adapter_of(c) for c in reversed(type(self).__mro__)
+                     if modes.get(c) == "fused"]
+            self._fused_list = fused
+        return fused
+
+    def _program(self):
+        """One compiled program for both phases: the kernel, then (if ``adapting``) every fused
+        adapter in work order. Returns the raw output, the adapted state, the adaptation state
+        and the adapters' records."""
+        if self._program_jit is None:
+            fused = self._fused()
+
+            def program(state, astate, adapting):
+                raw = self.kernel(state)
+
+                def adapt(args):
+                    astate, st = args
+                    recs = {}
+                    for ad in fused:
+                        a, st, rec = ad.step(astate[ad.name], st, StepInfo(pre=state, raw=raw))
+                        astate = {**astate, ad.name: a}
+                        recs[ad.name] = rec
+                    return astate, st, recs
+
+                def skip(args):
+                    shapes = jax.eval_shape(adapt, args)[2]
+                    return args[0], args[1], jax.tree.map(
+                        lambda s: jnp.zeros(s.shape, s.dtype), shapes)
+
+                astate, adapted, recs = jax.lax.cond(adapting, adapt, skip, (astate, raw))
+                return raw, adapted, astate, recs
+
+            self._program_jit = jax.jit(program)
+        return self._program_jit
+
+    def _program_astate(self, state, adapting: bool) -> dict:
+        """The fused adapters' state for this call: created (and kept) at the first warmup
+        iteration; outside warmup, a throwaway of the right shape if there is none yet."""
+        out = {}
+        for ad in self._fused():
+            a = self._astate.get(ad.name)
+            if a is None:
+                a = self._adapter_state_for(ad, state) if adapting else ad.init(state)
+            out[ad.name] = a
+        return out
+
     def _stash_adapter_records(self, name: str, rec: dict, rows: int = 1) -> None:
         """Adapter records ride with the iteration's record: copied in its one prefetch."""
         self._adapter_pending[name] = (rec, rows)
@@ -420,8 +496,19 @@ class BaseSampler(AdapterRunner):
     def step(self):
         """Advance the chain by one iteration."""
         pre = self.state = self.preprocess(self.state)
-        self.state = self._kernel_jit(self.state)
-        self._step_ctx = _StepCtx(pre, self.state)
+        if self._fused():
+            adapting = self._phase is Phase.WARMUP
+            raw, adapted, astate, recs = self._program()(
+                pre, self._program_astate(pre, adapting), adapting)
+            if adapting:
+                self._astate.update(astate)
+                for name, rec in recs.items():
+                    self._stash_adapter_records(name, rec)
+            self.state = raw
+            self._step_ctx = _StepCtx(pre, raw, adapted if adapting else None)
+        else:
+            self.state = self._kernel_jit(self.state)
+            self._step_ctx = _StepCtx(pre, self.state)
         # Inside sample(), the previous transition's record is copied to the host only now, while
         # this kernel runs on the device (nothing the kernel reads depends on it).
         self._flush_pending()
@@ -472,11 +559,17 @@ class BaseSampler(AdapterRunner):
             return str(treedef), [(np.shape(x), np.result_type(x),
                                    bool(getattr(x, "weak_type", False))) for x in leaves]
 
-        out = self._kernel_jit(self.state)
-        if avals(out) != avals(self.state):
-            out = self._kernel_jit(out)
+        if self._fused():
+            # The one program both phases run (warmup and sampling share it via a traced flag).
+            out = self._program()(self.state, self._program_astate(self.state, False), False)
+            what = f"kernel with {len(self._fused())} fused adapter(s)"
+        else:
+            out = self._kernel_jit(self.state)
+            if avals(out) != avals(self.state):
+                out = self._kernel_jit(out)
+            what = "kernel"
         jax.block_until_ready(out)
-        log.info("kernel compiled in %.1f s", time.perf_counter() - t)
+        log.info("%s compiled in %.1f s", what, time.perf_counter() - t)
         return self
 
     def warmup(self, n: int | None = None):
@@ -723,6 +816,29 @@ class BaseSampler(AdapterRunner):
                      if self._save_generated else None),
             collapse=collapse)
         return self._summary
+
+
+def _adapter_modes(cls, fuse: bool) -> dict:
+    """``{adapter-mixin class: "fused" | "in_chain"}`` for a sampler class. Walks the MRO from
+    the base upward --- postprocess work order --- and fuses the adapters met before the first
+    legacy ``_postprocess_hooks``; every later one runs in-chain, after the legacy work below it."""
+    key = (cls, fuse)
+    modes = _MODES.get(key)
+    if modes is None:
+        modes, legacy = {}, not fuse
+        for c in reversed(cls.__mro__):
+            hook = vars(c).get("_postprocess_hooks")
+            if hook is None or c is BaseSampler:
+                continue
+            if is_adapter_hook(hook):
+                modes[c] = "in_chain" if legacy else "fused"
+            else:
+                legacy = True
+        _MODES[key] = modes
+    return modes
+
+
+_MODES: dict = {}
 
 
 def _undeclared_stop(cls) -> bool:

@@ -199,3 +199,178 @@ def test_a_per_rung_adapter_runs_on_every_pt_host():
     for k, host in enumerate(s._adapt_hosts):
         assert int(host.adaptation_state("rung")["n"]) == 12
         assert np.allclose(host.adaptation_records("rung")["beta"], betas[k])
+
+
+# --- fused adapters: one program with the kernel -------------------------------------------------- #
+
+def _run(s, w=40, n=20):
+    s.warmup(w)
+    s.sample(n)
+    return s
+
+
+def _same_run(a, b, names=()):
+    assert np.array_equal(a.get_samples_flat(), b.get_samples_flat())
+    da, db = a.diagnostics("all"), b.diagnostics("all")
+    assert sorted(da) == sorted(db)
+    for k in da:
+        assert np.array_equal(da[k], db[k]), k
+    for name in names:
+        ra, rb = a.adaptation_records(name), b.adaptation_records(name)
+        assert sorted(ra) == sorted(rb)
+        for k in ra:
+            assert np.array_equal(ra[k], rb[k]), (name, k)
+    assert jax.tree.all(jax.tree.map(np.array_equal, jax.device_get(a.state.ham_params),
+                                     jax.device_get(b.state.ham_params)))
+
+
+def test_an_adapter_with_no_legacy_hook_below_it_is_fused_and_matches_in_chain_bitwise():
+    fused = _toy_sampler(Recorder, ToyStepSize)
+    chain = _toy_sampler(Recorder, ToyStepSize, fuse_adapters=False)
+    assert fused._adapter_mode(ToyStepSize) == "fused" and len(fused._fused()) == 2
+    assert chain._adapter_mode(ToyStepSize) == "in_chain" and chain._fused() == []
+    _same_run(_run(fused), _run(chain), names=("toy_rm", "recorder"))
+
+
+class _NoOp(Adapter):
+    name = "noop"
+
+    def init(self, state):
+        return {}
+
+    def step(self, a, state, info):
+        return a, state, {}
+
+
+@adapter_mixin(lambda owner: _NoOp())
+class NoOp:
+    pass
+
+
+def _mixture(k=3, per=6):
+    """The loop golden's 3-valued mixture (tests/_golden_stage1_capture.py): a live marginal table."""
+    from mimcs.model import IntegerParameter
+    rng = np.random.default_rng(0)
+    y = np.concatenate([rng.normal(3.0 * (j - (k - 1) / 2), 1.0, per) for j in range(k)])
+
+    def lp(v):
+        return -0.5 * jnp.sum((y - v["mu"][v["z"]]) ** 2) - 0.5 * jnp.sum(v["mu"] ** 2)
+
+    return Model([EuclideanParameter("mu", (k,))], {"p": lp},
+                 discrete_parameters=[IntegerParameter("z", (k * per,), lower=0, upper=k - 1)])
+
+
+@pytest.mark.parametrize("case", ["nuts", "score_dense", "gibbs_marginal"])
+def test_the_kernel_inside_the_fused_program_is_bit_identical(case):
+    """A no-op adapter, fused below the legacy mixins, puts the kernel inside the program. The
+    kernel's arithmetic must not move (on CPU; the GPU's FMA contraction is Stage 3's question)."""
+    from mimcs.adaptation import DiscreteMarginalAdaptation
+    from mimcs.samplers import SystematicScanMetropolisWithinGibbs as Gibbs
+    from mimcs.testing import correlated_gaussian
+    if case == "nuts":
+        m, kw, below = _gauss(), {}, ()
+    elif case == "score_dense":
+        m, kw, below = correlated_gaussian().model, dict(mass_adapt="score", metric="dense"), ()
+    else:
+        m, kw, below = _mixture(), dict(discrete_sweeps=1), (Gibbs,)
+    above = (DiscreteMarginalAdaptation,) if case == "gibbs_marginal" else ()
+    plain = nuts(extra_mixins=above + below, **kw)(m, 3)
+    with_noop = nuts(extra_mixins=above + (NoOp,) + below, **kw)(m, 3)
+    assert with_noop._fused() and with_noop._adapter_mode(NoOp) == "fused"
+    _same_run(_run(plain, 60, 30), _run(with_noop, 60, 30))
+    if case == "gibbs_marginal":
+        assert np.array_equal(plain.get_discrete_flat(), with_noop.get_discrete_flat())
+
+
+class _Bump:
+    """A legacy hook that rewrites what the toy step size reads (as centering rewrites the score
+    a ported mass reads): it must run before the adapter whenever it sits below it."""
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self.is_adapting:
+            state = state._replace(step_size=state.step_size + 0.01)
+        return state
+
+
+def _rm_replay(steps, accept, bump_first):
+    """The toy step size's recursion, replayed in float64 from the recorded acceptances."""
+    out, s = [], None
+    for t, (prev, a) in enumerate(zip(steps[:-1], accept[1:]), start=2):
+        g = (t + 5.0) ** -0.6
+        if bump_first:
+            s = np.exp(np.log(prev + 0.01) + g * (a - 0.8))
+        else:
+            s = np.exp(np.log(prev) + g * (a - 0.8)) + 0.01
+        out.append(s)
+    return np.asarray(out)
+
+
+def test_a_legacy_hook_below_an_adapter_keeps_it_in_chain_and_in_order(monkeypatch):
+    from mimcs.samplers import base
+    s = _toy_sampler(ToyStepSize, _Bump)
+    assert s._adapter_mode(ToyStepSize) == "in_chain" and s._fused() == []
+    s.warmup(30)
+    steps = s.warmup_step_sizes()
+    acc = s.adaptation_records("toy_rm")["accept"].astype(float)
+    assert np.allclose(steps[1:], _rm_replay(steps, acc, bump_first=True), rtol=1e-5)
+
+    # control: forcing it fused runs the adapter before the bump, and the replay must say so
+    monkeypatch.setattr(base, "_adapter_modes", lambda cls, fuse: {ToyStepSize: "fused"})
+    f = _toy_sampler(ToyStepSize, _Bump)
+    assert f._fused()
+    f.warmup(30)
+    steps = f.warmup_step_sizes()
+    acc = f.adaptation_records("toy_rm")["accept"].astype(float)
+    assert np.allclose(steps[1:], _rm_replay(steps, acc, bump_first=False), rtol=1e-5)
+    assert not np.allclose(steps[1:], _rm_replay(steps, acc, bump_first=True), rtol=1e-5)
+
+
+class _Peek:
+    """A legacy hook above a fused adapter: reads the state before super() (the raw kernel
+    output, as SpreadTracker.observe does) and after (the adapted one)."""
+
+    def _postprocess_hooks(self, state):
+        if self.is_adapting:
+            self.peek_pre.append(state)
+        state = super()._postprocess_hooks(state)
+        if self.is_adapting:
+            self.peek_post.append(state)
+        return state
+
+
+def test_legacy_hooks_above_a_fused_adapter_see_the_raw_output_then_the_adapted_state():
+    s = _toy_sampler(_Peek, ToyStepSize)
+    s.peek_pre, s.peek_post = [], []
+    assert s._adapter_mode(ToyStepSize) == "fused"
+    s.warmup(10)
+    final = s.warmup_step_sizes()
+    pre = np.asarray([float(x.step_size) for x in s.peek_pre])
+    post = np.asarray([float(x.step_size) for x in s.peek_post])
+    assert np.array_equal(post, final)                 # the program's adapted step, substituted
+    assert np.array_equal(pre[1:], final[:-1])         # raw output: the kernel keeps the step
+    assert pre[0] == pytest.approx(0.3)
+
+
+class _Meddle:
+    def _postprocess_hooks(self, state):
+        if self.is_adapting:
+            state = state._replace(step_size=state.step_size * 1.0 + 0.0)
+        return super()._postprocess_hooks(state)
+
+
+def test_a_hook_that_changes_the_state_before_super_cannot_silently_drop_fused_work():
+    s = _toy_sampler(_Meddle, ToyStepSize)
+    with pytest.raises(RuntimeError, match="before calling super"):
+        s.warmup(2)
+
+
+def test_compile_compiles_the_one_program_both_phases_run():
+    s = _toy_sampler(ToyStepSize)
+    s.compile()
+    n = s._program_jit._cache_size()
+    _run(s, 20, 10)
+    assert n == 1 and s._program_jit._cache_size() == 1
+    assert s._kernel_jit._cache_size() == 0
+    plain = _run(_toy_sampler(ToyStepSize), 20, 10)
+    _same_run(s, plain, names=("toy_rm",))             # and compile() moved nothing
