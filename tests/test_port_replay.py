@@ -487,3 +487,31 @@ def test_metric_port_on_pt_hosts_replays_every_rung(x64):
         ad = ported._adapt_hosts[k]._adapter_of(Ported)
         got = worst(_metric_pairs(stream, replay(ad, stream), "x"))
         assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- float32: what the port changes for a float32 user ------------------------------------------ #
+
+@pytest.mark.parametrize("case", ["score:diagonal", "score:dense_cholesky",
+                                  "score:dense_multiplicative", "metric:kl_shared_leaves"])
+def test_float32_adaptation_tracks_the_float64_reference(case, x64):
+    """The adapter traced in float32 on the stream cast to float32, against the float64 legacy
+    reference. On these benign targets the SGD is contractive, so rounding does not accumulate:
+    measured over 1000 iterations the written mass / metric stays within 1.3e-6 everywhere
+    (predicted <= 1e-4). The stiff targets are experiments/port_replay's."""
+    from _replay import to_f32
+    from mimcs.adaptation import MetricAdaptation, ScoreMassAdaptation
+    kind, name = case.split(":")
+    if kind == "score":
+        opts = SCORE_CASES[name]
+        stream = capture(_score_case(legacy.ScoreMassAdaptation, opts), 300, _score_extract)
+        ad = _ported_adapter(_score_case(ScoreMassAdaptation, opts), ScoreMassAdaptation)
+        pairs = lambda out: _score_pairs(stream, out)
+    else:
+        ek, algo = METRIC_CASES[name]
+        stream = capture(_metric_case(legacy.MetricAdaptation, _exprs()[ek], algo), 300,
+                         _metric_extract("x"))
+        ad = _ported_adapter(_metric_case(MetricAdaptation, _exprs()[ek], algo), MetricAdaptation)
+        pairs = lambda out: _metric_pairs(stream, out, "x")
+    config.enable_x64(False)
+    got = worst(pairs(replay(ad, stream, cast=to_f32)))
+    assert got["written"] <= 1e-5, got
