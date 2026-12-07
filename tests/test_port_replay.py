@@ -515,3 +515,44 @@ def test_float32_adaptation_tracks_the_float64_reference(case, x64):
     config.enable_x64(False)
     got = worst(pairs(replay(ad, stream, cast=to_f32)))
     assert got["written"] <= 1e-5, got
+
+
+# --- round 2: the low-rank trackers ------------------------------------------------------------- #
+
+@pytest.mark.parametrize("kind", ["sanger", "held_basis"])
+@pytest.mark.parametrize("aux", [False, True])
+def test_jax_trackers_reproduce_the_numpy_trackers(kind, aux, x64):
+    """The JAX trackers (`_subspace.JaxTracker`) against the NumPy ones the legacy mixins use, on
+    one correlated stream (400 steps; held basis: block 20, so the init QR and many block ends
+    fall inside). Control: a perturbed clip fraction must differ."""
+    from mimcs.adaptation._stochastic import rm_gain
+    from mimcs.adaptation._subspace import JaxTracker, make_tracker
+    rng = np.random.default_rng(0)
+    n, J = 8, 2
+    A = rng.standard_normal((n, n))
+    v1, v2 = rng.standard_normal(n), rng.standard_normal(n)
+    L = np.linalg.cholesky(A @ A.T / n + 3 * np.outer(v1, v1) + 2 * np.outer(v2, v2)
+                           + 0.1 * np.eye(n))
+    xs = [L @ rng.standard_normal(n) for _ in range(400)]
+    us = [rng.standard_normal(n) for _ in range(400)]
+
+    def run(frac):
+        ref = make_tracker(kind, n, J, 5.0, 0.75, 0.1, 1.0, block=20, gap=5)
+        jt = JaxTracker(kind, n, J, 5.0, 0.75, frac, 1.0, block=20, gap=5, aux=aux)
+        step = jax.jit(lambda s, x, lr, c, a: jt.step(s, x, lr, c, a))
+        s, pairs = jt.init(), []
+        for t, (x, u) in enumerate(zip(xs, us), start=1):
+            lr = rm_gain(t, 5.0, 0.75)
+            ref.step(x, lr, t, u if aux else None)
+            s = step(s, x, lr, t, u if aux else None)
+            # copies: the NumPy trackers update their arrays in place (`self.lam += ...`)
+            p = {"lam": (s["lam"], np.array(ref.lam)), "W": (s["W"], np.array(ref.W)),
+                 "gamma": (jt.gamma(s), np.array(ref.gamma()))}
+            if aux:
+                p["lam_aux"] = (s["lam_aux"], np.array(ref.lam_aux))
+            pairs.append(p)
+        return worst(pairs)
+
+    got = run(0.1)
+    assert max(got.values()) <= 1e-10, got
+    assert run(0.11)["lam"] > 1e-6

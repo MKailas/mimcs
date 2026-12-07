@@ -1,7 +1,7 @@
 """The legacy (host-side NumPy) adaptation mixins, frozen as the replay oracle's reference.
 
-Verbatim copies of the classes as they stood at dev ``1a59beb``, before GPU-plan Stage 2 point 3
-ported them to :class:`~mimcs.samplers.adapters.Adapter` s (``tests/_replay.py``). Only the imports
+Verbatim copies of the classes as they stood at dev ``1a59beb`` (round 1) and ``03dd8d7`` (round 2:
+low-rank, shaped metric, unit vector), before GPU-plan Stage 2 point 3 ported them to :class:`~mimcs.samplers.adapters.Adapter` s (``tests/_replay.py``). Only the imports
 are new: those below, and two relative imports inside methods made absolute. Do not edit the class bodies: their value is that they are the old code. The
 building blocks they call (``_ScoreBlock``, ``_PerUnitClip``, ``_make_kl_step``, ``SpreadTracker``,
 ...) stay in the library, where the still-legacy shaped metric and low-rank mass use them.
@@ -26,6 +26,11 @@ from mimcs.adaptation.discrete_random_walk import DEFAULT_TARGET_ACCEPT, _REPORT
 from mimcs.adaptation.metric import (_PerUnitClip, _make_geometric_step, _make_kl_step,
                                      _make_log_change, _trust_region)
 from mimcs.adaptation.score_mass import _ScoreBlock
+# round 2 (dev 03dd8d7): the low-rank mass, the shaped metric, the unit-vector centering
+from mimcs.adaptation.lowrank_mass import _LowRankBlock
+from mimcs.adaptation._subspace import make_tracker, tracker_kwargs
+from mimcs.adaptation.unit_vector import _geodesic_step, _householder_for
+from mimcs.model import SphereChart, UnitVectorParameter
 
 log = get_logger("tests.legacy_adaptation")
 
@@ -758,3 +763,395 @@ class MetricAdaptation:
                 "never became usable.", skipped, self._metric_count,
                 dict(self._metric_nonfinite))
         return state
+
+
+# --- mimcs/adaptation/lowrank_mass.py @ 03dd8d7 --------------------------------
+
+class LowRankAdaptation:
+    """Mixin: adapt each :class:`~mimcs.hmc.LowRankQuadraticKinetic` block's diagonal-plus-rank-J
+    mass to its score covariance (diagonal by log-mass SGD, low-rank by Sanger/Oja)."""
+
+    def _init_hooks(self, **kwargs):
+        self._lr_n0 = float(kwargs.get("lowrank_n0", DEFAULT_N0))
+        self._lr_kappa = float(kwargs.get("lowrank_kappa", DEFAULT_KAPPA))
+        self._lr_clip_frac = float(kwargs.get("lowrank_clip_frac", 0.1))
+        self._lr_center_grad = bool(kwargs.get("lowrank_center_grad", True))
+        self._lr_mass_lr_const = float(kwargs.get("lowrank_mass_lr_const", 1.0))
+        self._lr_oja_const = float(kwargs.get("lowrank_oja_const", 1.0))
+        self._lr_min_samples = int(kwargs.get("lowrank_min_samples", 50))
+        self._lr_ema, self._lr_ema_warmup = ema_options(kwargs)   # both off by default
+        # The rank-J tracker (``_subspace.TRACKERS``) and the held basis's knobs.
+        self._lr_tracker = str(kwargs.get("lowrank_tracker", "held_basis"))
+        self._lr_tracker_kwargs = tracker_kwargs(kwargs, "lowrank")
+        self._lr_blocks: dict | None = None    # {kinetic id: _LowRankBlock}
+        # The fitted target, shared with ScoreMassAdaptation (``mass_target``, :mod:`._geometric`).
+        # The spread's options and window (the kernel's start coordinates; :mod:`._geometric`).
+        self._lr_track = SpreadTracker(kwargs)
+        self._lr_target, self._lr_spread = self._lr_track.target, self._lr_track.spread
+        super()._init_hooks(**kwargs)
+
+    def _lowrank_kinetics(self):
+        """The low-rank kinetic blocks this mixin adapts (rank attribute, mass_mode None). A
+        low-rank *shaped* metric block also has a ``rank`` but is adapted by
+        :class:`~mimcs.adaptation.ShapedMetricAdaptation`, so it is excluded here."""
+        return [k for k in self.kinetics
+                if getattr(k, "rank", None) is not None and k.mass_mode is None
+                and not getattr(k, "is_shaped", False)]
+
+    def _preprocess_hooks(self, state):
+        state = super()._preprocess_hooks(state)
+        self._lr_track.capture(state)
+        return state
+
+    def _host_prefetch(self, state) -> list:
+        """What this hook will read on the host this iteration (``mimcs._host``)."""
+        out = super()._host_prefetch(state)
+        if self._phase is Phase.WARMUP and self._lowrank_kinetics():
+            out.append(total_score(self, state))
+            if self._lr_track.active:
+                out += [state.coordinate, self._lr_track.pre]
+        return out
+
+    def _postprocess_hooks(self, state):
+        spread = None               # read off the kernel's output, before other hooks run
+        if self._lr_track.active and self._phase is Phase.WARMUP:
+            spread = self._lr_track.observe(state, host=lambda x: host_array(self, x)).u
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+        kinetics = self._lowrank_kinetics()
+        if not kinetics:
+            return state
+        if self._lr_blocks is None:
+            self._lr_blocks = {}
+        total_grad = host_array(self, total_score(self, state))     # one copy for every block
+        new = {}
+        for k in kinetics:
+            score = np.asarray(gather_host(k, total_grad), dtype=float)
+            if k.id not in self._lr_blocks:
+                self._lr_blocks[k.id] = _LowRankBlock(
+                    score.shape[0], k.rank, self._lr_n0, self._lr_kappa, self._lr_clip_frac,
+                    self._lr_center_grad, self._lr_mass_lr_const, self._lr_oja_const,
+                    self._lr_min_samples, self._lr_ema, self._lr_ema_warmup,
+                    self._lr_tracker, self._lr_tracker_kwargs,
+                    target=self._lr_target, spread=self._lr_spread)
+                log.debug("low-rank mass adaptation started on block %r: %d coordinate(s), "
+                          "rank %d, %s tracker, %s target", k.id, score.shape[0], k.rank,
+                          self._lr_tracker, self._lr_target)
+            u = None if spread is None else np.asarray(k._gather(spread), dtype=float)
+            new[k.id] = self._lr_blocks[k.id].update(score, u)
+        return state._replace(ham_params={**state.ham_params, **new})
+
+    def _finalize_hooks(self, state):
+        """Freeze each block's mass (the EMA of D under ``mass_ema``, final eigenvectors)."""
+        state = super()._finalize_hooks(state)
+        if self._lr_blocks:
+            frozen = {kid: b.finalized() for kid, b in self._lr_blocks.items()}
+            state = state._replace(ham_params={**state.ham_params, **frozen})
+            log.debug("froze the low-rank mass of block(s) %s (%s diagonal, final "
+                      "eigenvectors)", sorted(frozen), "EMA" if self._lr_ema else "raw")
+        return state
+
+
+# --- mimcs/adaptation/shaped_metric.py @ 03dd8d7 -------------------------------
+
+class ShapedMetricAdaptation:
+    """Mixin: adapt each shaped-metric block's ``D(x)`` (diagonal KL) and constant shape ``A``."""
+
+    def _init_hooks(self, **kwargs):
+        self._shp_kappa = float(kwargs.get("shaped_kappa", DEFAULT_KAPPA))
+        self._shp_n0 = float(kwargs.get("shaped_n0", DEFAULT_N0))
+        self._shp_clip_frac = float(kwargs.get("shaped_clip_frac", 0.1))
+        self._shp_oja_const = float(kwargs.get("shaped_oja_const", 1.0))
+        # The low-rank shape's tracker (``_subspace.TRACKERS``) and the held basis's knobs.
+        self._shp_tracker = str(kwargs.get("shaped_tracker", "held_basis"))
+        self._shp_tracker_kwargs = tracker_kwargs(kwargs, "shaped")
+        self._shp_min_samples = int(kwargs.get("shaped_min_samples", 50))
+        # Likewise `metric_center_grad` (off by default): fit covariances rather than second moments.
+        self._shp_center_grad = bool(kwargs.get("metric_center_grad", False))
+        self._shp_mean_grad = None        # running mean of the score (centring)
+        # And the shared EMA keys, with MetricAdaptation's defaults: an EMA of D(x) frozen for
+        # sampling (on) / also driving warmup and whitening A (off).
+        self._shp_ema_on, self._shp_ema_warmup = ema_options(kwargs, sample_default=True)
+        self._shp_ema: dict = {}          # EMA of the D-expr params per block id
+        self._shp_count = 0
+        self._shp_diag: dict = {}         # raw D-expr params per block id (Python-side SGD iterate)
+        self._shp_clips: dict = {}        # _PerUnitClip per block id
+        self._shp_step_fns: dict = {}     # jitted D-KL grad step per block id
+        self._shp_shape: dict = {}        # shape adapter per block id (_ScoreBlock or a tracker)
+        self._shp_nonfinite: dict = {}    # skipped (non-finite) D(x) units per block id
+        # The fitted target (``mass_target``): under "geometric", D(x) takes the geometric loss and
+        # the shape A is fitted on the D-whitened score *and* the D-whitened spread (_geometric).
+        self._shp_track = SpreadTracker(kwargs, learned=True)
+        self._shp_spread_mean = None      # running mean of u (centring)
+        self._shp_change_fns: dict = {}   # jitted log-D change per block id
+        self._shp_capped: dict = {}       # trust-region binds per block id
+        super()._init_hooks(**kwargs)
+
+    def shaped_nonfinite_count(self, block_id: str | None = None) -> int:
+        """Non-finite ``D(x)`` gradient units skipped (as :meth:`MetricAdaptation.metric_nonfinite_count`)."""
+        if block_id is not None:
+            return int(self._shp_nonfinite.get(block_id, 0))
+        return int(sum(self._shp_nonfinite.values()))
+
+    def _shaped_blocks(self):
+        return [k for k in self.kinetics if getattr(k, "is_shaped", False)]
+
+    def _make_diag_step(self, block):
+        """The shared KL step on the ``D(x)`` params, with the current shape as an argument (the
+        geometric loss under ``mass_target="geometric"``)."""
+        if self._shp_track.active:
+            c = self._shp_track.c
+            return _make_geometric_step(
+                lambda dp, shape, q, qn, qo, labels, score, u: block.geometric_loss(
+                    {"diag": dp, "shape": shape}, q, qn, qo, labels, score, u, c),
+                block.size)
+        return _make_kl_step(
+            lambda dp, shape, q, labels, score, lr: block.metric_loss(
+                {"diag": dp, "shape": shape}, q, labels, score),
+            block.size)
+
+    def _new_shape_adapter(self, block):
+        if block.shape_kind == "dense":
+            if self._shp_track.active:          # the geometric step on the whitened score/spread
+                return _ScoreBlock("dense", block.size, self._shp_n0, self._shp_kappa,
+                                   self._shp_clip_frac, False, False, target="geometric",
+                                   spread=self._shp_track.spread)
+            return _ScoreBlock("dense", block.size, self._shp_n0, self._shp_kappa,
+                               self._shp_clip_frac, False, False)     # center off: we whiten here
+        return make_tracker(self._shp_tracker, block.size, block.rank, self._shp_n0,
+                            self._shp_kappa, self._shp_clip_frac, self._shp_oja_const,
+                            **self._shp_tracker_kwargs)
+
+    def _preprocess_hooks(self, state):
+        state = super()._preprocess_hooks(state)
+        self._shp_track.capture(state)
+        return state
+
+    def _postprocess_hooks(self, state):
+        # The spread is read off the kernel's own output, before any other hook can change it.
+        spread = (self._shp_track.observe(state)
+                  if self._shp_track.active and self._phase is Phase.WARMUP else None)
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+        blocks = self._shaped_blocks()
+        if not blocks:
+            return state
+
+        self._shp_count += 1
+        lr = rm_gain(self._shp_count, self._shp_n0, self._shp_kappa)
+        q = state.coordinate
+        labels = getattr(state, "discrete", None)
+        total = total_score(self, state)                   # total potential gradient (the score)
+        score_np = np.asarray(host_array(self, total), dtype=float)
+
+        # Centre the score by its running mean (E[score] -> 0 at stationarity), exactly as
+        # `MetricAdaptation` does under the same flag. The *same* centred score then feeds D(x)'s KL
+        # step and A's whitening, so the shape sees the covariance its `lambda_j` is meant to track.
+        if self._shp_center_grad:
+            if self._shp_mean_grad is None:
+                self._shp_mean_grad = np.zeros_like(score_np)
+            delta = score_np - self._shp_mean_grad
+            self._shp_mean_grad += lr * delta              # SA running mean
+            score_np = delta
+            total = jnp.asarray(delta)
+
+        lr_j = jnp.asarray(lr, float)
+        geo = None
+        if spread is not None:
+            u = spread.u
+            # centred for the marginal spread (that *is* the covariance) or under
+            # metric_center_grad, as the score is --- MetricAdaptation's rule
+            if self._shp_track.spread == "marginal" or self._shp_center_grad:
+                if self._shp_spread_mean is None:
+                    self._shp_spread_mean = np.zeros_like(u)
+                centred = u - self._shp_spread_mean
+                self._shp_spread_mean += lr * centred
+                u = centred
+            geo = (jnp.asarray(spread.q_new), jnp.asarray(spread.q_old), u)
+        new_ham = dict(state.ham_params)
+
+        for k in blocks:
+            if k.id not in self._shp_diag:
+                self._shp_diag[k.id] = state.ham_params[k.id]["diag"]
+                self._shp_clips[k.id] = _PerUnitClip(self._shp_diag[k.id], k.size)
+                self._shp_step_fns[k.id] = self._make_diag_step(k)
+                self._shp_shape[k.id] = self._new_shape_adapter(k)
+                log.debug("shaped-metric adaptation started on block %r: %d coordinate(s), "
+                          "%s shape, which starts after a %d-iteration D(x) burn-in",
+                          k.id, k.size, k.shape_kind, self._shp_min_samples)
+            shape_params = state.ham_params[k.id]["shape"]
+
+            # 1) D(x): one per-unit clipped KL-SGD step on the raw D-expr iterate (MetricAdaptation's).
+            diag = self._shp_diag[k.id]
+            if geo is None:
+                g, gnorm, shared_norms = self._shp_step_fns[k.id](diag, shape_params, q, labels,
+                                                                 total, lr_j)
+            else:
+                g, gnorm, shared_norms = self._shp_step_fns[k.id](
+                    diag, shape_params, q, geo[0], geo[1], labels, total, jnp.asarray(geo[2]))
+            gain = rm_gain(self._shp_count, self._shp_n0, self._shp_kappa)
+            old = diag
+            diag, n_bad, applied = self._shp_clips[k.id].update(
+                diag, g, gnorm, shared_norms, lr, gain, self._shp_clip_frac)
+            if geo is not None and applied:          # trust region, as MetricAdaptation's
+                if k.id not in self._shp_change_fns:
+                    self._shp_change_fns[k.id] = _make_log_change(
+                        lambda dp, x, lab, k=k: k._log_D(x, lab, dp))
+                change = self._shp_change_fns[k.id](old, diag, labels, q, geo[0], geo[1])
+                diag, bound = _trust_region(old, diag, change)
+                if bound:
+                    self._shp_capped[k.id] = self._shp_capped.get(k.id, 0) + 1
+            if n_bad:
+                self._shp_nonfinite[k.id] = self._shp_nonfinite.get(k.id, 0) + n_bad
+                log.debug("shaped metric %r: skipped %d non-finite D(x) KL-gradient unit(s) at "
+                          "warmup iteration %d (%d skipped so far)", k.id, n_bad,
+                          self._shp_count, self._shp_nonfinite[k.id])
+            if applied:
+                self._shp_diag[k.id] = diag
+                if self._shp_ema_on:
+                    self._shp_ema[k.id] = (diag if k.id not in self._shp_ema else
+                                           tree_ema(self._shp_ema[k.id], diag, lr))
+            # The D(x) the chain is simulated with and that whitens A: the EMA under
+            # `mass_ema_warmup` (A is then fitted under the metric the chain actually runs
+            # with), else the raw iterate.
+            drive = self._shp_ema.get(k.id, diag) if self._shp_ema_warmup else diag
+
+            # 2) whiten the block score by that D(x); 3) adapt A after the D burn-in.
+            adapter = self._shp_shape[k.id]
+            if self._shp_count > self._shp_min_samples:
+                # The second, **eager** metric evaluation --- outside the jitted step --- so it
+                # needs the labels too, or `D` here would silently be evaluated under different
+                # labels from the step's.
+                D = np.asarray(k._D(q, labels, drive), dtype=float)
+                h = score_np[k.s:k.e] / np.sqrt(D)          # D(x)^{-1/2}-whitened block score
+                u_w = None
+                if geo is not None:
+                    # The spread whitened by the mean of D at its two endpoints --- the matrix
+                    # counterpart of the diagonal loss's 1/2 (M(q_new) + M(q_old)), and the same
+                    # pre-whitening as the constant low-rank block's sqrt(D) u.
+                    D_new = np.asarray(k._D(geo[0], labels, drive), dtype=float)
+                    D_old = np.asarray(k._D(geo[1], labels, drive), dtype=float)
+                    u_w = np.asarray(geo[2], float)[k.s:k.e] * np.sqrt(0.5 * (D_new + D_old))
+                if k.shape_kind == "dense":
+                    adapter.update(h, self._shp_count, u_w)  # _ScoreBlock: A = Cov(h) or its GM
+                    shape_out = jnp.asarray(adapter.K)
+                else:
+                    if u_w is None:                          # tracker: A = I + sum gamma vv^T
+                        adapter.step(h, lr, self._shp_count)
+                    else:                                    # gamma from the GM along each w_j
+                        adapter.step(h, lr, self._shp_count, u_w / np.sqrt(self._shp_track.c))
+                    shape_out = (jnp.asarray(adapter.W), jnp.asarray(adapter.gamma()))
+            else:
+                shape_out = shape_params                     # A = I while D(x) settles
+
+            new_ham[k.id] = {"diag": drive, "shape": shape_out}
+
+        return state._replace(ham_params=new_ham)
+
+    def _finalize_hooks(self, state):
+        """Freeze each shaped block's EMA ``D(x)`` for sampling under ``mass_ema``, keeping its
+        shape."""
+        state = super()._finalize_hooks(state)
+        if self._shp_ema_on and self._shp_ema:
+            ham = dict(state.ham_params)
+            for bid, avg in self._shp_ema.items():
+                ham[bid] = {"diag": avg, "shape": ham[bid]["shape"]}
+            state = state._replace(ham_params=ham)
+            log.debug("froze the EMA D(x) of shaped block(s) %s after %d update(s)",
+                      sorted(self._shp_ema), self._shp_count)
+        skipped = self.shaped_nonfinite_count()
+        if skipped:
+            log.warning(
+                "shaped metric: %d D(x) adaptation unit(s) over %d warmup iteration(s) were "
+                "skipped for a non-finite KL gradient (per block: %s) --- usually a pathological "
+                "initial fit.", skipped, self._shp_count, dict(self._shp_nonfinite))
+        return state
+
+
+# --- mimcs/adaptation/unit_vector.py @ 03dd8d7 ---------------------------------
+
+class UnitVectorCenteringAdaptation:
+    """Mixin: fit each adaptive unit vector's stereographic chart (pole + scale) to the chain."""
+
+    def _init_hooks(self, **kwargs):
+        self._uv_target_frac = float(kwargs.get("unit_vector_target_frac", 0.5))
+        self._uv_min_samples = int(kwargs.get("unit_vector_min_samples", 50))
+        self._uv_n0 = float(kwargs.get("unit_vector_adapt_n0", DEFAULT_N0))
+        self._uv_kappa = float(kwargs.get("unit_vector_adapt_kappa", DEFAULT_KAPPA))
+        # (param index, param, ambient slice, coordinate slice) per adaptive unit vector. Both
+        # slices are needed, and they are different lengths: the draw is read from the *sample*
+        # (d components; the pole is a direction in ambient space) and the relabelled coordinate
+        # is written back to the *coordinate* (d-1 of them).
+        aoffs, coffs = self.model._ambient_offsets, self.model._coord_offsets
+        self._uv_params = [
+            (i, p, (int(aoffs[i]), int(aoffs[i + 1])), (int(coffs[i]), int(coffs[i + 1])))
+            for i, p in enumerate(self.model.parameters)
+            if isinstance(p, UnitVectorParameter) and p.adaptive]
+        # Estimator state, on the Python object (as every other mixin keeps it): the pole and the
+        # log-scale. Both are *published* into state.chart_hyperparams only once there are enough
+        # draws to be worth recharting.
+        self._uv_pole = {i: p.pole(p.init_hyperparams()) for i, p, _, _ in self._uv_params}
+        self._uv_log_scale = {i: jnp.zeros(p.batch_shape, float)
+                              for i, p, _, _ in self._uv_params}
+        self._uv_count = 0
+        super()._init_hooks(**kwargs)
+        log.debug("UnitVectorCenteringAdaptation: fitting the chart of %d adaptive unit "
+                  "vector(s) %s (target inside-fraction %.2f, recharting from iteration %d)",
+                  len(self._uv_params), [p.name for _, p, _, _ in self._uv_params],
+                  self._uv_target_frac, self._uv_min_samples + 1)
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP or not self._uv_params:
+            return state
+
+        self._uv_count += 1
+        gain = rm_gain(self._uv_count, self._uv_n0, self._uv_kappa)
+        new_hyperparams = list(state.chart_hyperparams)
+
+        for i, p, (a_lo, a_hi), _ in self._uv_params:
+            x = jnp.reshape(state.sample[a_lo:a_hi], p.ambient_shape)
+
+            # The quantile is read under the chart the estimator currently believes in, which
+            # is what keeps the two estimators consistent before the first chart is published.
+            # (Once published this is exactly `state.coordinate`'s slice.)
+            chart = SphereChart(householder=_householder_for(self._uv_pole_step(i, gain, x)),
+                                log_scale=self._uv_log_scale[i])
+            u = jnp.reshape(p.to_coordinate(x, chart), p.batch_shape + (p.d - 1,))
+            inside = (jnp.sum(u * u, axis=-1) < 1.0).astype(float)
+            self._uv_log_scale[i] = (
+                self._uv_log_scale[i] + gain * (inside - self._uv_target_frac))
+            new_hyperparams[i] = SphereChart(householder=chart.householder,
+                                             log_scale=self._uv_log_scale[i])
+
+        if self._uv_count <= self._uv_min_samples:
+            return state
+
+        # Relabel: hold the sample fixed and re-derive its coordinate under the new charts.
+        new_coordinate = state.coordinate
+        for i, p, (a_lo, a_hi), (c_lo, c_hi) in self._uv_params:
+            new_coordinate = new_coordinate.at[c_lo:c_hi].set(
+                p.to_coordinate(state.sample[a_lo:a_hi], new_hyperparams[i]))
+        return self.state_at_coordinate(
+            state, new_coordinate, sample=state.sample,
+            hyperparams=tuple(new_hyperparams))
+
+    def _uv_pole_step(self, i, gain, x):
+        """One Robbins--Monro step of the pole along the geodesic toward ``-x``; returns the pole.
+
+        Riemannian SGD on ``F(p) = 0.5 E[d(p, -x)^2]``, whose gradient is ``-Log_p(-x)``: the
+        step is ``Exp_p(gain * Log_p(-x))``. Vectorized over an array of unit vectors, each with
+        its own pole and its own draw.
+        """
+        self._uv_pole[i] = _geodesic_step(self._uv_pole[i], -x, gain)
+        return self._uv_pole[i]
+
+    def unit_vector_chart(self, name: str):
+        """The fitted ``(pole, plane_offset)`` of parameter ``name`` --- for diagnostics/tests."""
+        for i, p, _, _ in self._uv_params:
+            if p.name == name:
+                hyper = self.state.chart_hyperparams[i]
+                return p.pole(hyper), p.plane_offset(hyper)
+        raise KeyError(f"no adaptive unit-vector parameter named {name!r}")

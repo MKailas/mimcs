@@ -413,17 +413,22 @@ class _ScoreMassAdapter(Adapter):
         if self.geometric and self.spread == "difference":
             a["window"] = window_init(state.coordinate.shape[0], self.k, state.coordinate.dtype)
         for kid, mode, d, _, _ in self.blocks:
-            b = {"mean_grad": jnp.zeros(d, float), "mean_spread": jnp.zeros(d, float)}
-            if mode == "dense":
-                b.update(K=jnp.eye(d, dtype=float), S=jnp.eye(d, dtype=float),
-                         K_logdiag=jnp.zeros(d, float), log_clip=jnp.zeros((), float))
-            else:
-                b.update(log_mass=jnp.zeros(d, float), log_clip=jnp.zeros(d, float))
-            if self.ema:
-                b["ema"] = jnp.zeros((d, d) if mode == "dense" else (d,), float)
-                b["ema_set"] = jnp.zeros((), bool)
-            a["blocks"][kid] = b
+            a["blocks"][kid] = self.block_init(mode, d)
         return a
+
+    def block_init(self, mode, d):
+        """One block's initial state (``_ScoreBlock.__init__``): ``K = S = I`` or ``log M = 0``,
+        the threshold at ``log 1``. Also the shaped metric's dense shape ``A``."""
+        b = {"mean_grad": jnp.zeros(d, float), "mean_spread": jnp.zeros(d, float)}
+        if mode == "dense":
+            b.update(K=jnp.eye(d, dtype=float), S=jnp.eye(d, dtype=float),
+                     K_logdiag=jnp.zeros(d, float), log_clip=jnp.zeros((), float))
+        else:
+            b.update(log_mass=jnp.zeros(d, float), log_clip=jnp.zeros(d, float))
+        if self.ema:
+            b["ema"] = jnp.zeros((d, d) if mode == "dense" else (d,), float)
+            b["ema_set"] = jnp.zeros((), bool)
+        return b
 
     # --- one iteration ---
 
