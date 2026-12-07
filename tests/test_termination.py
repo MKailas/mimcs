@@ -821,3 +821,67 @@ def test_features_of_a_unit_vector_model_flow_through_the_mixin():
     sampler.warmup()
     assert sampler.warmup_terminated_early()
     assert np.asarray(sampler._term_features).shape[1] == problem.model.n_features == 5
+
+
+# --- the boundary contract (_next_boundary) ------------------------------------ #
+
+@pytest.mark.parametrize("terminate", ["rhat", "classifier"])
+def test_next_boundary_is_where_the_checks_run(terminate):
+    """The declared boundaries are exactly the iterations at which a check ran, including across
+    separate warmup() calls; between them should_stop() cannot change (warmup() enforces it)."""
+    sampler = nuts(terminate=terminate, min_warmup=20, check_every=10, max_warmup=10_000)(
+        correlated_gaussian().model, 0)
+    assert sampler._next_boundary(0) == 20
+    declared, checked, n_stats = set(), [], 0
+    for _ in range(55):                       # one iteration per call: boundaries across calls
+        declared.add(sampler._boundary_after(sampler._warmup_seen))
+        sampler.warmup(1)
+        stats = len(sampler.warmup_mixing_stats())
+        if stats > n_stats:
+            checked.append(sampler._warmup_seen)
+        n_stats = stats
+    assert checked == [20, 30, 40, 50]
+    assert set(checked) <= declared and declared == {20, 30, 40, 50, 60}
+    assert sampler._warmup_seen == sampler._term_seen == 55
+
+
+class _StopAtSeven:
+    """should_stop() flips at iteration 7, and no boundary is declared."""
+
+    def should_stop(self):
+        return super().should_stop() or self._warmup_seen >= 7
+
+
+class _DeclaresSeven:
+    """The same flip, declared (at `declare_boundary`): both hooks on one class, as the contract
+    asks --- a class defining should_stop() alone is read as undeclared."""
+
+    def _init_hooks(self, **kwargs):
+        self._declare = kwargs.pop("declare_boundary")
+        super()._init_hooks(**kwargs)
+
+    def should_stop(self):
+        return super().should_stop() or self._warmup_seen >= 7
+
+    def _next_boundary(self, seen):
+        sup = super()._next_boundary(seen)
+        mine = self._declare if seen < self._declare else None
+        return mine if sup is None else (sup if mine is None else min(sup, mine))
+
+
+def test_an_undeclared_should_stop_counts_every_iteration_as_a_boundary():
+    sampler = nuts(extra_mixins=(_StopAtSeven,))(correlated_gaussian().model, 0)
+    assert sampler._boundary_after(3) == 4
+    sampler.warmup(20)
+    assert sampler._warmup_seen == 7                     # stopped exactly where it flipped
+
+
+def test_a_flip_off_the_declared_boundaries_raises():
+    """Control first: declaring the true flip iteration (7) runs; declaring 9 must raise."""
+    ok = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=7)(correlated_gaussian().model, 0)
+    assert ok._boundary_after(0) == 7
+    ok.warmup(20)
+    assert ok._warmup_seen == 7
+    bad = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=9)(correlated_gaussian().model, 0)
+    with pytest.raises(RuntimeError, match="_next_boundary"):
+        bad.warmup(20)

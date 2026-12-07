@@ -33,6 +33,7 @@ from jax import Array
 from .._host import host_array
 from .._logging import get_logger
 from ..hmc.state import HamiltonianContext
+from ..samplers.adapters import AdapterRunner
 from ..samplers.base import Phase
 from .swaps import apply_swaps
 
@@ -83,8 +84,12 @@ class AdaptState(NamedTuple):
     replaced: bool = False
 
 
-class _AdaptationHost:
-    """Terminal of the mixin chain: just enough surface for the adaptation mixins to run."""
+class _AdaptationHost(AdapterRunner):
+    """Terminal of the mixin chain: just enough surface for the adaptation mixins to run.
+
+    A ported mixin's :class:`~mimcs.samplers.adapters.Adapter` runs here in-chain (one jitted call
+    per rung; its state and records are the host's own), until point 4 of the GPU plan vmaps the
+    rungs."""
 
     def __init__(self, model, kinetics, owner, rung: int = 0, **kwargs):
         self.model = model

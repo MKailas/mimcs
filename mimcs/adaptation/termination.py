@@ -157,6 +157,18 @@ class _WarmupTermination:
     def _warmup_budget(self) -> int:
         return self._term_max_warmup
 
+    def _next_boundary(self, seen: int) -> int | None:
+        """The next check: the answer of :meth:`should_stop` changes only inside a check, i.e. at
+        a count that is ``>= min_warmup`` and a multiple of ``check_every``. Counted on this
+        mixin's own ``_term_seen`` and translated to the loop's ``seen`` (the two agree whenever
+        the loop drives the hooks)."""
+        sup = super()._next_boundary(seen)
+        every = self._term_check_every
+        nxt = max(self._term_seen + 1, self._term_min_warmup)
+        nxt = -(-nxt // every) * every
+        mine = seen + (nxt - self._term_seen)
+        return mine if sup is None else min(sup, mine)
+
     # --- observation ---
 
     def _host_prefetch(self, state) -> list:

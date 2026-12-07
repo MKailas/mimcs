@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Adapter protocol** (`mimcs.samplers.adapters`; GPU warmup plan, Stage 2 point 2). A mixin can
+  now adapt through an `Adapter` (`init` / `step` / `finalize`, pure JAX over a state pytree kept
+  beside the sampler state, declared with `@adapter_mixin`). One with no legacy postprocess hook
+  below it runs inside one compiled program with the kernel; any other runs in-chain at its own
+  place, so the order of work against legacy hooks is unchanged. Per-iteration records go to
+  `adaptation_records()`. No in-tree mixin is ported yet: every chain is bit-identical (loop
+  golden); on CPU, fused and in-chain runs agree bitwise, as does the kernel inside the program.
+- **Warmup boundaries.** A mixin overriding `should_stop()` declares where its answer can change
+  (`_next_boundary`; termination: its checks), and `warmup()` raises on a flip anywhere else.
+
 ## v0.1.24
 
 - **One host snapshot per iteration** (`mimcs/_host.py`). The loop and its hooks read the kernel's

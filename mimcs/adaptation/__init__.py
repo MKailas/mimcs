@@ -25,6 +25,7 @@ is an MRO error. Options are read from ``**kwargs`` by name --- see
 ``docs/reference/algo_kwargs.md``.
 """
 
+from ..samplers.adapters import Adapter, StepInfo, adapter_mixin
 from .step_size import RobbinsMonroStepSize, LineSearchStepSizeAdaptation
 from .covariance import DiagonalCovarianceAdaptation
 from .discrete_marginal import DiscreteMarginalAdaptation
@@ -49,4 +50,5 @@ __all__ = [
     "RobustCenteringAdaptation", "UnitVectorCenteringAdaptation",
     "RelativisticMassAdaptation", "LowRankAdaptation", "HessianSoftnessAdaptation",
     "UniformInit", "StepSizeLineSearch", "PathfinderInit", "ADVIInit", "DADVIInit",
-    "GelmanRubinTermination", "ClassifierTermination"]
+    "GelmanRubinTermination", "ClassifierTermination",
+    "Adapter", "StepInfo", "adapter_mixin"]

@@ -218,6 +218,8 @@ Adaptation is where the "K separate samplers" idea earns its place. Rather than 
 
 The slicing and the stacking are each **one jitted dispatch** (`_split_rungs`, `_stack_params`; GPU warmup plan, Stage 1): every rung's coordinate, gradient, label and parameter rows, its β and its pre-swap move come out of one compiled call, and every adapted leaf goes back through another — where the eager version issued ~`6 + L + 2P` slices per rung and `K + 1` dispatches per stacked leaf. Being pure data movement, it is bit-for-bit the eager result.
 
+A host is also an `AdapterRunner` (doc 02, "Adapters"): a ported mixin's `Adapter` runs on it in-chain, one jitted call per rung, with its state and records on the host (`host.adaptation_state`, `host.adaptation_records`). Vmapping the rungs into one call is a later step of the GPU plan.
+
 Every existing mass mixin — `ScoreMassAdaptation`, `MassMatrixAdaptation`, `LowRankAdaptation`, the learned and shaped metrics, the Hessian softness — then works per temperature, unmodified. This is the one place where the natural-but-unworkable design is exactly right, because adaptation is bookkeeping on a state, with none of the run-time-variable trip count that made K trajectory builders unworkable.
 
 ### Adapting the ladder
