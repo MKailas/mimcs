@@ -86,11 +86,21 @@ def test_the_host_gather_matches_the_kinetics_own():
 
 # --- the pipelined sampling store ------------------------------------------------------------- #
 
-def _gauss_sampler(seed=0):
+def _gauss_sampler(seed=0, **kw):
     from mimcs.model import EuclideanParameter, Model
     from mimcs.testing import nuts
     m = Model([EuclideanParameter("x", (3,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
-    return nuts()(m, seed)
+    return nuts(**kw)(m, seed)
+
+
+#: the two loop paths: every adaptation fused into one compiled program (``_program_jit``, the
+#: default since every library adaptation is an adapter), and the plain kernel with the adapters
+#: in-chain (``fuse_adapters=False``; ``_kernel_jit``)
+PATHS = {"fused": dict(), "kernel": dict(fuse_adapters=False)}
+
+
+def _transition_jit(s, path):
+    return s._program() if path == "fused" else s._kernel_jit
 
 
 def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
@@ -113,41 +123,47 @@ def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
     assert len(s._diag_phase) == 70 and all(len(v) == 70 for v in s._diag.values())
 
 
-def test_an_error_inside_sample_still_leaves_a_consistent_store():
-    s = _gauss_sampler()
+@pytest.mark.parametrize("path", list(PATHS))
+def test_an_error_inside_sample_still_leaves_a_consistent_store(path):
+    s = _gauss_sampler(**PATHS[path])
     s.warmup(20)
-    kernel, calls = s._kernel_jit, []
+    attr = "_program_jit" if path == "fused" else "_kernel_jit"
+    kernel, calls = getattr(s, attr), []
+    assert kernel is not None
 
-    def failing(state):
+    def failing(*args):
         calls.append(1)
         if len(calls) == 6:
             raise RuntimeError("boom")
-        return kernel(state)
-    s._kernel_jit = failing
+        return kernel(*args)
+    setattr(s, attr, failing)
     with pytest.raises(RuntimeError, match="boom"):
         s.sample(10)
     assert len(s._samples) == 5 and s._pending is None and not s._pipeline
     assert len(s._diag_phase) == 25 and all(len(v) == 25 for v in s._diag.values())
-    s._kernel_jit = kernel
+    setattr(s, attr, kernel)
     s.sample(5)                                               # and it carries on normally
     assert len(s._samples) == 10
 
 
 # --- compile() --------------------------------------------------------------------------------- #
 
-def test_compile_warms_the_kernel_and_changes_nothing():
-    """`compile()` runs the kernel once and throws the result away: afterwards the loop must not
-    compile the kernel again, and the chain must be bit-identical to one without the call."""
-    a, b = _gauss_sampler(seed=3), _gauss_sampler(seed=3)
+@pytest.mark.parametrize("path", list(PATHS))
+def test_compile_warms_the_kernel_and_changes_nothing(path):
+    """`compile()` runs the kernel (or, fused, the program) once and throws the result away:
+    afterwards the loop must not compile it again, and the chain must be bit-identical to one
+    without the call."""
+    a, b = _gauss_sampler(seed=3, **PATHS[path]), _gauss_sampler(seed=3, **PATHS[path])
+    assert bool(a._fused()) == (path == "fused")
     state = a.state
     assert a.compile() is a
     assert a.state is state                                   # nothing moved
-    n = a._kernel_jit._cache_size()
+    n = _transition_jit(a, path)._cache_size()
     assert n >= 1
     for s in (a, b):
         s.warmup(30)
         s.sample(20)
-    assert a._kernel_jit._cache_size() == n                   # no compile inside the loop
+    assert _transition_jit(a, path)._cache_size() == n        # no compile inside the loop
     assert np.array_equal(a.get_samples_flat(), b.get_samples_flat())
     assert all(np.array_equal(a.diagnostics("all")[k], b.diagnostics("all")[k])
                for k in b.diagnostics("all"))
