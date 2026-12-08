@@ -348,7 +348,7 @@ class BaseSampler(AdapterRunner):
         # sample(): no hook reads the host there, and the wait would block on the kernel just
         # dispatched instead of leaving it to overlap the previous record's commit.
         if not self._pipeline:
-            cache.prefetch(self._host_prefetch(state))
+            cache.prefetch(self._host_reads(state))
         self._chain_entry = state            # the chain's raw input (StepInfo.raw)
         try:
             state = self._postprocess_hooks(state)
@@ -361,6 +361,28 @@ class BaseSampler(AdapterRunner):
         else:
             self._commit_record(record)
         return state
+
+    def _host_reads(self, state) -> list:
+        """What this iteration's host reads will be, for the one prefetch in :meth:`postprocess`.
+
+        On the legacy path the hooks and the record read ``state`` (or arrays a hook makes, which
+        no prefetch can know). With fused adapters warming up, every hook above the bottom of the
+        chain --- termination --- and the record read the **adapted** state, whose leaves are the
+        program's own output buffers, distinct from the raw ones; prefetching the raw state would
+        copy buffers nobody reads and leave each real read to block on its own. So prefetch the
+        adapted state's reads, its step size and the adapter records, all known before the hooks
+        run: one wait for the iteration (the record's commit then hits the cache)."""
+        ctx = self._step_ctx
+        if ctx is None or ctx.adapted is None or ctx.raw is not state:
+            return self._host_prefetch(state)
+        adapted = ctx.adapted
+        reads = self._host_prefetch(adapted)
+        step = getattr(adapted, "step_size", None)
+        if step is not None:
+            reads.append(step)
+        for rec, _ in self._adapter_pending.values():
+            reads.extend(jax.tree.leaves(rec))
+        return reads
 
     def _collect_record(self, state):
         """What :meth:`postprocess` records for this transition, as device references: every
