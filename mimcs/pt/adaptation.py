@@ -122,6 +122,11 @@ class _AdaptationHost(AdapterRunner):
     def _finalize_hooks(self, state):
         return state
 
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        """Terminal of the end-of-warmup report: a ported mixin logs what its adapter learned
+        here (its ``finalize`` is jitted and cannot), so the host forwards it per rung."""
+        return None
+
 
 class PerTemperatureAdaptation:
     """Mixin: run ``adapt_mixins`` once per temperature and stack the results back.
@@ -265,6 +270,13 @@ class PerTemperatureAdaptation:
             out.append(host._postprocess_hooks(sub).ham_params)
         return state._replace(
             ham_params={**state.ham_params, **self._stack_params(out)})
+
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        """Each rung's mixins report too --- a ported mixin's warnings (a learned metric's skipped
+        non-finite steps, a softness never adapted) live in this hook, not in a jitted finalize."""
+        super()._warmup_end_hooks(completed, stopped)
+        for host in self._adapt_hosts:
+            host._warmup_end_hooks(completed, stopped)
 
     def _finalize_hooks(self, state):
         """Let each temperature's mixins freeze whatever they average (e.g. an EMA mass)."""

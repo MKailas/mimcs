@@ -24,8 +24,9 @@ limit degrees of freedom is ``d``, which also keeps the 1-D case non-degenerate.
 
 SGD uses the shared schedule ``(n + n0)^{-kappa}`` (kappa=0.75, n0=5) and the same adaptive
 gradient clipping as ``ScoreMassAdaptation`` (dimension-aware init, converging gain). The
-log-masses live on the Python object; only ``m`` (in ``ham_params[kinetic.id]``) crosses
-into the JAX state. Adaptation runs during warmup only. Smoothing is optional and off by default,
+log-masses, the clip threshold and the count are the state of an
+:class:`~mimcs.samplers.adapters.Adapter` (pure JAX, runnable inside the kernel's compiled
+program); only ``m`` (in ``ham_params[kinetic.id]``) crosses into the sampler state. Adaptation runs during warmup only. Smoothing is optional and off by default,
 as for every mass adaptation except the learned metrics (:mod:`mimcs.adaptation._ema`): ``mass_ema`` keeps an EMA of the mass
 in log space and freezes it for sampling, and ``mass_ema_warmup`` also lets it drive warmup.
 """
@@ -34,18 +35,78 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
 import jax.numpy as jnp
+import numpy as np
 
-from .._host import total_score
 from .._logging import get_logger
-from ..samplers.base import Phase
-from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
-from ._ema import LogEMA, ema_options
+from ..samplers.adapters import Adapter, adapter_mixin
+from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
+from ._ema import ema_options
+from .score_mass import _BlockView
 
 log = get_logger(__name__)
 
 
+class _RelativisticMassAdapter(Adapter):
+    """Per-particle KL-SGD on ``theta = log m``: ``grad = 1/2 (nu - |g_i|^2 / m_i)``, scaled by the
+    norm clip (threshold ``exp(log_clip)``, a stochastic quantile started at ``log n_particles``),
+    then an optional log-space EMA. The mass is written every warmup iteration."""
+
+    name = "relativistic_mass"
+
+    def __init__(self, kinetic, *, n0, kappa, clip_frac, ema, ema_warmup):
+        self.kinetic = kinetic
+        self.n0, self.kappa, self.clip_frac = n0, kappa, clip_frac
+        self.ema, self.ema_warmup = ema, ema_warmup
+
+    def init(self, state):
+        k = self.kinetic
+        log_mass = jnp.log(jnp.asarray(state.ham_params[k.id], float))
+        a = {"count": jnp.zeros((), jnp.int32), "log_mass": log_mass,
+             "log_clip": jnp.asarray(math.log(log_mass.shape[0]), float)}   # init: log d
+        if self.ema:
+            a["ema"] = jnp.zeros_like(log_mass)
+            a["ema_set"] = jnp.zeros((), bool)
+        return a
+
+    def step(self, a, state, info):
+        k = self.kinetic
+        nu = k.particle_dim
+        score = k._gather(sum(state.potential_grads.values()))
+        s = k.particle_grad_sq(score)                                  # |g_i|^2 per particle
+        count = a["count"] + 1
+        lr = (count + self.n0) ** (-self.kappa)
+        m = jnp.exp(a["log_mass"])
+        grad = 0.5 * (nu - s / m)                                      # dL/dtheta per particle
+        gnorm = jnp.sqrt(jnp.sum(grad ** 2))
+        thr = jnp.exp(a["log_clip"])
+        scale = jnp.minimum(1.0, thr / (gnorm + 1e-12))
+        exceeded = (gnorm > thr).astype(thr.dtype)
+        a = dict(a, count=count, log_clip=a["log_clip"] + lr * (exceeded - self.clip_frac),
+                 log_mass=a["log_mass"] - lr * scale * grad)
+        m = jnp.exp(a["log_mass"])
+        if self.ema:                           # fold the raw iterate into the EMA (log space)
+            lm = jnp.log(m)
+            a["ema"] = jnp.where(a["ema_set"], a["ema"] + lr * (lm - a["ema"]), lm)
+            a["ema_set"] = jnp.ones((), bool)
+            if self.ema_warmup:                # the EMA drives warmup
+                m = jnp.exp(a["ema"])
+        old = state.ham_params[k.id]
+        hp = {**state.ham_params, k.id: jnp.asarray(m, jnp.result_type(old))}
+        return a, state._replace(ham_params=hp), {}
+
+    def finalize(self, a, state):
+        """Freeze the EMA of the mass for sampling, under ``mass_ema``."""
+        if not self.ema:
+            return state
+        kid = self.kinetic.id
+        old = state.ham_params[kid]
+        avg = jnp.asarray(jnp.exp(a["ema"]), jnp.result_type(old))
+        return state._replace(ham_params={**state.ham_params,
+                                          kid: jnp.where(a["ema_set"], avg, old)})
+
+
+@adapter_mixin(lambda owner: owner._make_relativistic_mass_adapter())
 class RelativisticMassAdaptation:
     """Mixin: SGD-adapt the relativistic per-particle mass to the score covariance.
 
@@ -56,10 +117,6 @@ class RelativisticMassAdaptation:
         self._rm_kappa = float(kwargs.get("rel_mass_kappa", DEFAULT_KAPPA))
         self._rm_clip_frac = float(kwargs.get("rel_mass_clip_frac", 0.1))
         self._rm_ema_on, self._rm_ema_warmup = ema_options(kwargs)   # both off by default
-        self._rm_ema = LogEMA("diagonal") if self._rm_ema_on else None   # per-particle vector
-        self._rm_count = 0
-        self._rm_log_mass = None        # theta = log m (per particle)
-        self._rm_log_clip = None
         super()._init_hooks(**kwargs)
 
     def _rel_kinetic(self):
@@ -69,47 +126,41 @@ class RelativisticMassAdaptation:
                 return k
         raise ValueError("RelativisticMassAdaptation requires a relativistic kinetic")
 
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-        kinetic = self._rel_kinetic()
-        nu = kinetic.particle_dim
-        score = kinetic._gather(total_score(self, state))
-        s = np.asarray(kinetic.particle_grad_sq(score), float)      # |g_i|^2 per particle
+    def _make_relativistic_mass_adapter(self) -> _RelativisticMassAdapter:
+        return _RelativisticMassAdapter(self._rel_kinetic(), n0=self._rm_n0, kappa=self._rm_kappa,
+                                        clip_frac=self._rm_clip_frac, ema=self._rm_ema_on,
+                                        ema_warmup=self._rm_ema_warmup)
 
-        if self._rm_log_mass is None:
-            self._rm_log_mass = np.log(np.asarray(state.ham_params[kinetic.id], float))
-            self._rm_log_clip = math.log(s.shape[0])            # clip threshold init: log d
+    # --- host views, under the legacy attribute names ---
 
-        self._rm_count += 1
-        m = np.exp(self._rm_log_mass)
-        grad = 0.5 * (nu - s / m)                                   # dL/dtheta per particle
-        gnorm = float(np.sqrt(np.sum(grad ** 2)))
+    @property
+    def _rm_count(self) -> int:
+        a = self.adaptation_state("relativistic_mass")
+        return 0 if a is None else int(a["count"])
 
-        thr = math.exp(self._rm_log_clip)
-        scale = min(1.0, thr / (gnorm + 1e-12))
-        exceeded = 1.0 if gnorm > thr else 0.0
-        self._rm_log_clip += (rm_gain(self._rm_count, self._rm_n0, self._rm_kappa)
-                              * (exceeded - self._rm_clip_frac))
+    @property
+    def _rm_log_mass(self):
+        a = self.adaptation_state("relativistic_mass")
+        return None if a is None else np.asarray(a["log_mass"])
 
-        lr = rm_gain(self._rm_count, self._rm_n0, self._rm_kappa)
-        self._rm_log_mass -= lr * scale * grad
+    @property
+    def _rm_log_clip(self):
+        a = self.adaptation_state("relativistic_mass")
+        return None if a is None else float(a["log_clip"])
 
-        m = np.exp(self._rm_log_mass)
-        if self._rm_ema is not None:        # fold the raw iterate into the EMA
-            self._rm_ema.update(m, lr)
-            if self._rm_ema_warmup:
-                m = self._rm_ema.value()    # the EMA drives warmup
-        return state._replace(ham_params={**state.ham_params, kinetic.id: jnp.asarray(m)})
+    @property
+    def _rm_ema(self):
+        """The EMA of the mass (``.value()`` in mass space; ``None`` before the first update), or
+        ``None`` with smoothing off."""
+        if not self._rm_ema_on:
+            return None
+        a = self.adaptation_state("relativistic_mass")
+        if a is None:
+            return _BlockView._EMA(None, False, False)
+        return _BlockView._EMA(np.asarray(a["ema"]), a["ema_set"], False)
 
-    def _finalize_hooks(self, state):
-        """Freeze the EMA of the mass for sampling, under ``mass_ema`` (see :mod:`._ema`)."""
-        state = super()._finalize_hooks(state)
-        if self._rm_ema is not None and self._rm_ema.value() is not None:
-            kinetic = self._rel_kinetic()
-            state = state._replace(ham_params={
-                **state.ham_params, kinetic.id: jnp.asarray(self._rm_ema.value())})
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
+        if self._rm_ema_on and self._rm_count:
             log.debug("froze the EMA relativistic mass of block %r after %d update(s)",
-                      kinetic.id, self._rm_count)
-        return state
+                      self._rel_kinetic().id, self._rm_count)

@@ -27,6 +27,16 @@
   metric reuses the learned metric's update and the score mass's dense step; the unit-vector chart
   fit relabels and reseeds in-graph. Replayed against the frozen legacy mixins: x64 1e-15..3e-13
   per iteration on every option, PT hosts included. Goldens regenerated.
+- **The remaining adaptations ported to Adapters** (third round): the covariance mass, the
+  relativistic mass, the Hessian softness (block spectrum in-graph), mean/sd and median/MAD
+  centering (recharting and reseeding in-graph), and the random-walk proposal covariance. Every
+  adaptation in `mimcs.adaptation` is now an adapter, so a sampler with centering, a riemannian
+  block or adaptive RWMH fuses its whole adaptation. Replayed against the frozen legacy mixins: x64
+  1e-16..1e-14 per iteration, PT hosts included; float32 within 1.6e-6 of the float64 reference
+  (centering's coordinate within 9e-6 sd, the f32 cancellation of `z - mu`). A PT sampler now
+  forwards `_warmup_end_hooks` to its rung hosts, whose end-of-warmup warnings were dropped. The
+  relativistic kinetic's initial mass is strongly typed (the first adapted write recompiled the
+  kernel). Golden `pt_blocks` regenerated.
 
 ## v0.1.24
 
