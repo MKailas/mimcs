@@ -313,7 +313,7 @@ class BaseHMC(BaseSampler):
 
         The one place the potential caches are refreshed outside the kernel, shared by chart
         recharting (:meth:`state_at_coordinate`) and by a moved temperature ladder
-        (:meth:`mimcs.pt.LadderAdaptation._reseed_at_new_betas`).
+        (:meth:`mimcs.pt.ladder._LadderAdapter._reseed_at_new_betas`).
 
         **Both arguments are traced; only ``self.potentials`` is closed over.** That split is the
         whole correctness argument, and it is the same one that makes ``_kernel_jit`` safe: the
@@ -322,7 +322,7 @@ class BaseHMC(BaseSampler):
         bakes in the **first** call's chart and ladder as compile-time constants; every later
         reseed would then refresh the cache against a chart nobody is integrating, with the right
         shapes, the right dtypes, and no error. That is precisely the failure this method exists to
-        prevent (see :meth:`~mimcs.pt.LadderAdaptation._reseed_at_new_betas` for what a stale cache
+        prevent (see :meth:`~mimcs.pt.ladder._LadderAdapter._reseed_at_new_betas` for what a stale cache
         costs), so it must not be "simplified" into a closure.
         """
         seed = init_integrator_state(

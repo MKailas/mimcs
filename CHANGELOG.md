@@ -37,6 +37,16 @@
   forwards `_warmup_end_hooks` to its rung hosts, whose end-of-warmup warnings were dropped. The
   relativistic kinetic's initial mass is strongly typed (the first adapted write recompiled the
   kernel). Golden `pt_blocks` regenerated.
+- **Parallel tempering adapts in one compiled program** (GPU warmup plan, point 4). The K rung
+  hosts' adapters now run under one `jax.vmap` over the rungs (`PerTemperatureAdaptation`, an
+  adapter), and the ladder's update and potential reseed are a global adapter; with the step size
+  above them, a PT warmup iteration is one program. The vmap is bitwise equal to running the rungs
+  one at a time (x64 and float32); replayed against the frozen K-host loop and host-side ladder:
+  x64 <= 6.3e-16 on 11 configurations (labels, swaps with a lag window, low rank, softness,
+  joint selection, per-rung step size). The hosts remain as read-only views; a per-temperature
+  mixin with a legacy hook gets the old loop (`PerTemperatureHostLoop`). The ladder's in-graph
+  gain differs from the host's by an ulp, so PT chains move: goldens `pt_blocks`, `pt_geo_labels`
+  regenerated.
 
 ## v0.1.24
 

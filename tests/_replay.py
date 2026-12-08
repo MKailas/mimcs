@@ -70,6 +70,11 @@ def capture(sampler, n: int, extract) -> Stream:
     finally:
         sampler._kernel_jit = kern
         del sampler.postprocess
+    if not raw or len(raw) != len(out):
+        # A reference whose adapters run fused never calls `_kernel_jit` (the program runs
+        # instead), and the stream would silently come back empty.
+        raise RuntimeError(f"capture recorded {len(raw)} kernel call(s) over {len(out)} "
+                           f"postprocess call(s): is the reference running a fused program?")
     return Stream(pre, raw, out)
 
 

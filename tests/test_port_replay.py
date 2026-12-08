@@ -101,10 +101,11 @@ def _step_size_reference(kind, seed=1):
                               step_size=0.5, target_accept=0.8)
     if kind == "pt_vector":
         from mimcs.pt import parallel_tempering
-        return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=seed,
-                                  adapt_ladder=False, selection="independent",
-                                  per_temperature_step_size=True, target_accept=0.8,
-                                  extra_mixins=(legacy.RobbinsMonroStepSize,))
+        with _legacy_pt():                  # the whole reference legacy: its loop runs the kernel
+            return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=seed,
+                                      adapt_ladder=False, selection="independent",
+                                      per_temperature_step_size=True, target_accept=0.8,
+                                      extra_mixins=(legacy.RobbinsMonroStepSize,))
     m = correlated_gaussian().model
     cls = make_sampler_class(legacy.RobbinsMonroStepSize, NUTS)
     return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.5, target_accept=0.8,
@@ -183,8 +184,9 @@ def _marginal_case(kind, mixin, seed=1, **kw):
     m = _mixture()
     if kind == "pt":
         from mimcs.pt import parallel_tempering
-        return parallel_tempering(m, n_temperatures=3, seed=seed, adapt_ladder=False,
-                                  extra_mixins=(mixin,), discrete_min_samples=10, **kw)
+        with _legacy_pt():                  # the whole reference legacy: its loop runs the kernel
+            return parallel_tempering(m, n_temperatures=3, seed=seed, adapt_ladder=False,
+                                      extra_mixins=(mixin,), discrete_min_samples=10, **kw)
     cls = make_sampler_class(mixin, Gibbs, NUTS)
     return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.2,
                discrete_min_samples=10, **kw)
@@ -1267,3 +1269,162 @@ def test_round_three_float32_adaptation_tracks_the_float64_reference(case, x64):
         err = max(np.max(np.abs(np.asarray(st.coordinate, np.float64) - o["coordinate"]))
                   for (st, _), o in zip(out, stream.out))
         assert err <= 2e-5, err
+
+
+# --- point 4: parallel tempering (the per-rung vmap and the ladder) ------------------------------ #
+
+import contextlib                                                    # noqa: E402
+
+
+@contextlib.contextmanager
+def _legacy_pt():
+    """Build with the frozen PT machinery (the K-host loop, the host-side ladder) patched in."""
+    import mimcs.pt.sampler as S
+    saved = (S.PerTemperatureAdaptation, S.PerTemperatureHostLoop, S.LadderAdaptation)
+    S.PerTemperatureAdaptation = S.PerTemperatureHostLoop = legacy.PerTemperatureAdaptation
+    S.LadderAdaptation = legacy.LadderAdaptation
+    try:
+        yield
+    finally:
+        S.PerTemperatureAdaptation, S.PerTemperatureHostLoop, S.LadderAdaptation = saved
+
+
+def _pt_plain(adapt, *, model="gauss", extra=("step",), **kw):
+    from mimcs.adaptation import RobbinsMonroStepSize
+    from mimcs.pt import parallel_tempering
+    from mimcs.testing import correlated_gaussian
+    m = correlated_gaussian().model if model == "gauss" else _gauss4()
+    extra = (RobbinsMonroStepSize,) if extra == ("step",) else extra
+    return lambda: parallel_tempering(m, n_temperatures=kw.pop("K", 3), seed=4,
+                                      adapt_mixins=adapt, extra_mixins=extra, **kw)
+
+
+def _pt_cases():
+    import sys as _sys
+    _sys.path.insert(0, str(pathlib.Path(__file__).parent))
+    from _golden_stage1_capture import golden_cases
+    from mimcs.adaptation import (HessianSoftnessAdaptation, LowRankAdaptation,
+                                  MassMatrixAdaptation, ScoreMassAdaptation)
+    from mimcs.hmc import LowRankQuadraticKinetic
+    golden = golden_cases()
+    return {
+        "score": _pt_plain((ScoreMassAdaptation,), beta_min=0.3),
+        "score_dense": _pt_plain((ScoreMassAdaptation,), metric="dense", beta_min=0.3),
+        "geometric_lag": _pt_plain((ScoreMassAdaptation,), beta_min=0.3, mass_target="geometric",
+                                   geometric_lag=3),
+        "lowrank": _pt_plain((LowRankAdaptation,), model="gauss4", beta_min=0.3,
+                             kinetics=[LowRankQuadraticKinetic(id="T", rank=1)],
+                             lowrank_min_samples=20),
+        "covariance": _pt_plain((MassMatrixAdaptation,), metric="dense", beta_min=0.3,
+                                mass_min_samples=20),
+        "beta_min_free": _pt_plain((ScoreMassAdaptation,), beta_min=0.3, adapt_beta_min=True),
+        "fixed_ladder": _pt_plain((ScoreMassAdaptation,), beta_min=0.3, adapt_ladder=False),
+        "joint": _pt_plain((ScoreMassAdaptation,), beta_min=0.3, selection="joint"),
+        "per_rung_step": _pt_plain((ScoreMassAdaptation,), beta_min=0.3,
+                                   per_temperature_step_size=True),
+        "pt_blocks": golden["pt_blocks"][0],          # dense, low rank, learned metric, softness
+        "pt_geo_labels": golden["pt_geo_labels"][0],  # labels per rung, geometric score mass
+    }
+
+
+def _pt_extract(s, st):
+    return {"params": _flat(st.ham_params), "log_prob": np.ravel(st.log_prob),
+            "grads": _flat(st.potential_grads), "step": np.ravel(st.step_size)}
+
+
+def _pt_pairs(stream, out):
+    return [{"params": (_flat(st.ham_params), o["params"]),
+             "log_prob": (np.ravel(st.log_prob), o["log_prob"]),
+             "grads": (_flat(st.potential_grads), o["grads"]),
+             "step": (np.ravel(st.step_size), o["step"])}
+            for (st, _), o in zip(out, stream.out)]
+
+
+def _pt_stream(case, n=150):
+    build = _pt_cases()[case]
+    with _legacy_pt():
+        ref = build()
+    assert any(c is legacy.PerTemperatureAdaptation for c in type(ref).__mro__)
+    stream = capture(ref, n, _pt_extract)
+    ported = build()
+    assert any(a.name == "per_temperature" for a in ported._fused()), "not the vmapped path"
+    # the adapters below termination, base-first: the order the legacy chain ran their work in
+    return stream, [a for a in ported._adapters()]
+
+
+@pytest.mark.parametrize("case", ["score", "score_dense", "geometric_lag", "lowrank",
+                                  "covariance", "beta_min_free", "fixed_ladder", "joint",
+                                  "per_rung_step", "pt_blocks", "pt_geo_labels"])
+def test_pt_port_replays_the_host_loop_and_the_legacy_ladder(case, x64):
+    """The per-rung vmap and the ladder adapter, open loop over the frozen PT machinery's stream:
+    every rung's mass parameters (all blocks), the ladder, the reseeded caches and the step size."""
+    stream, chain = _pt_stream(case)
+    got = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
+    assert max(got.values()) <= 1e-10, got
+    if case == "geometric_lag":
+        acc = [np.asarray(r.diagnostics["swap_accepted"]) for r in stream.raw]
+        assert sum(int(a.any()) for a in acc) >= 3, "no swaps: the replaced path is untested"
+    # controls: a host adapter's constant, and (where it adapts) the ladder's
+    pt = next(a for a in chain if a.name == "per_temperature")
+    host = pt.adapters[0]
+    attr = "kappa" if hasattr(host, "kappa") else "n0"
+    setattr(host, attr, getattr(host, attr) + 0.01)
+    control = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
+    setattr(host, attr, getattr(host, attr) - 0.01)
+    assert control["params"] > 1e-6, control
+    ladder = next(a for a in chain if a.name == "ladder")
+    if ladder.active:
+        ladder.kappa += 0.01
+        control = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
+        ladder.kappa -= 0.01
+        assert control["params"] > 1e-6 and control["log_prob"] > 1e-8, control
+
+
+@pytest.mark.parametrize("prec", ["x64", "f32"])
+def test_the_rung_vmap_is_the_per_rung_loop_bit_for_bit(prec, x64):
+    """The vmapped per-rung adapter against the same adapters run one rung at a time (the host
+    loop's arithmetic), on the golden's `pt_blocks` stream (a dense, a low-rank, a learned-metric
+    and a Hessian-softness block): bitwise equal at x64 and at float32 alike --- the vmap changes
+    nothing, so any float32 drift against the float64 reference is the adapters' own (TODO 37)."""
+    from _replay import to_f32
+    from mimcs.samplers.adapters import StepInfo
+    build = _pt_cases()["pt_blocks"]
+    with _legacy_pt():
+        stream = capture(build(), 60, lambda s, st: {})
+    config.enable_x64(prec == "x64")
+    conv = (lambda x: x) if prec == "x64" else to_f32
+    comp = next(a for a in build()._adapters() if a.name == "per_temperature")
+    vstep, steps = jax.jit(comp.step), [jax.jit(ad.step) for ad in comp.adapters]
+    r0 = conv(stream.raw[0])
+    a_v = comp.init(r0)
+    per0, sh0 = comp._rungs(r0)
+    a_l = [[ad.init(comp._sub(jax.tree.map(lambda x: x[k], per0), sh0)) for ad in comp.adapters]
+           for k in range(comp.K)]
+    for p, r in zip(stream.pre, stream.raw):
+        p, r = conv(p), conv(r)
+        a_v, st_v, _ = vstep(a_v, r, StepInfo(pre=p, raw=r))
+        per, sh = comp._rungs(r, p)
+        for k in range(comp.K):
+            sub = comp._sub(jax.tree.map(lambda x: x[k], per), sh)
+            for j, step in enumerate(steps):
+                a_l[k][j], sub, _ = step(a_l[k][j], sub, StepInfo(pre=None, raw=sub))
+            want = jax.tree.leaves(sub.ham_params)
+            got = jax.tree.leaves({kid: jax.tree.map(lambda x: x[k], v)
+                                   for kid, v in st_v.ham_params.items() if kid != "__betas"})
+            assert all(np.array_equal(np.asarray(g), np.asarray(w)) for g, w in zip(got, want))
+
+
+@pytest.mark.parametrize("case", ["score", "geometric_lag", "lowrank", "covariance",
+                                  "pt_geo_labels"])
+def test_pt_port_at_float32_tracks_the_float64_reference(case, x64):
+    """The PT chain at float32 against the float64 frozen machinery (300 iterations): the mass
+    parameters, the ladder and the caches within 1e-5 (measured <= 1.5e-6). `pt_blocks` is not
+    here: its hot rungs' dense score mass and learned metric amplify float32 rounding through their
+    transient (TODO 37; not the port's --- the vmap is bitwise the per-rung loop)."""
+    from _replay import to_f32
+    stream, chain = _pt_stream(case, n=300)
+    config.enable_x64(False)
+    out = _replay_chain(chain, Stream([to_f32(q) for q in stream.pre],
+                                      [to_f32(r) for r in stream.raw], stream.out))
+    got = worst(_pt_pairs(stream, out))
+    assert max(got.values()) <= 1e-5, got
