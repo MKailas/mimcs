@@ -861,3 +861,409 @@ def test_round_two_float32_adaptation_tracks_the_float64_reference(case, x64):
     config.enable_x64(False)
     got = worst(pairs(replay(ad, stream, cast=to_f32)))
     assert all(got[k] <= b for k, b in bounds.items()), got
+
+
+# --- round 3: the covariance mass --------------------------------------------------------------- #
+
+COV_CASES = {
+    "diagonal": dict(),
+    "dense": dict(metric="dense"),
+    "ema_diagonal": dict(mass_ema=True),
+    "ema_dense": dict(metric="dense", mass_ema=True),
+    "ema_warmup_diagonal": dict(mass_ema_warmup=True),
+    "ema_warmup_dense": dict(metric="dense", mass_ema_warmup=True),
+}
+
+
+def _cov_case(mixin, opts, seed=1):
+    m = _gauss4()
+    cls = make_sampler_class(mixin, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.4,
+               mass_min_samples=20, **opts)
+
+
+def _cov_extract(s, st):
+    out = {"written": st.ham_params["T"], "stat": s._mm_stat["T"], "mean": s._mm_mean["T"]}
+    if s._mm_ema_avg:
+        out["ema"] = s._mm_ema_avg["T"].value()
+    return out
+
+
+def _cov_pairs(stream, out):
+    from mimcs.adaptation.score_mass import _from_log_j
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"]["T"]
+        p = {"written": (st.ham_params["T"], o["written"]), "stat": (b["stat"], o["stat"]),
+             "mean": (b["mean"], o["mean"])}
+        if "ema" in o:
+            assert bool(b["ema_set"])
+            p["ema"] = (np.asarray(_from_log_j(b["ema"], np.ndim(b["ema"]) == 2)), o["ema"])
+        elif "ema" in b:
+            assert not bool(b["ema_set"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(COV_CASES))
+def test_covariance_mass_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import MassMatrixAdaptation as Ported
+    opts = COV_CASES[case]
+    stream = capture(_cov_case(legacy.MassMatrixAdaptation, opts), 300, _cov_extract)
+    assert sum("ema" in o for o in stream.out) == (280 if "ema" in case else 0)
+    ad = _ported_adapter(_cov_case(Ported, opts), Ported)
+    got = worst(_cov_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.kappa += 0.01
+    control = worst(_cov_pairs(stream, replay(ad, stream)))
+    assert control["written"] > 1e-6, control
+
+
+def test_covariance_mass_port_freezes_the_ema_like_the_legacy(x64):
+    """``finalize`` writes the EMA (``mass_ema``): the same frozen mass as the legacy's."""
+    from mimcs.adaptation import MassMatrixAdaptation as Ported
+    opts = COV_CASES["ema_dense"]
+    ref = _cov_case(legacy.MassMatrixAdaptation, opts)
+    stream = capture(ref, 120, _cov_extract)
+    frozen = np.asarray(ref._finalize_hooks(ref.state).ham_params["T"])
+    ad = _ported_adapter(_cov_case(Ported, opts), Ported)
+    st, a, _ = replay(ad, stream)[-1]
+    got = np.asarray(jax.jit(ad.finalize)(a, ref.state).ham_params["T"])
+    assert rel(got, frozen) <= 1e-10
+
+
+def test_covariance_mass_port_on_pt_hosts_replays_every_rung(x64):
+    from _replay import capture_hosts
+    from mimcs.adaptation import MassMatrixAdaptation as Ported
+    from mimcs.pt import parallel_tempering
+    from mimcs.testing import correlated_gaussian
+
+    def pt(mixin, metric):
+        return parallel_tempering(correlated_gaussian().model, n_temperatures=3, seed=4,
+                                  beta_min=0.3, adapt_mixins=(mixin,), mass_min_samples=20,
+                                  metric=metric)
+
+    for metric in ("diagonal", "dense"):
+        streams = capture_hosts(pt(legacy.MassMatrixAdaptation, metric), 120, _cov_extract)
+        ported = pt(Ported, metric)
+        for k, stream in enumerate(streams):
+            ad = ported._adapt_hosts[k]._adapter_of(Ported)
+            got = worst(_cov_pairs(stream, replay(ad, stream)))
+            assert max(got.values()) <= 1e-10, (metric, k, got)
+
+
+# --- round 3: the relativistic mass ------------------------------------------------------------- #
+
+def _rel_model():
+    """Three 2-d particles at scales 0.3, 1 and 4 (the masses must separate)."""
+    sd = jnp.repeat(jnp.asarray([0.3, 1.0, 4.0]), 2)
+    return Model([EuclideanParameter("x", (6,))],
+                 {"lp": lambda p: -0.5 * jnp.sum((p["x"] / sd) ** 2)})
+
+
+REL_CASES = {"plain": dict(), "ema": dict(mass_ema=True), "ema_warmup": dict(mass_ema_warmup=True),
+             "far_start": dict(init=np.full(6, 6.0))}
+
+
+def _rel_case(mixin, opts, seed=1):
+    from mimcs.adaptation import RobbinsMonroStepSize
+    from mimcs.hmc import HMC
+    from mimcs.testing.runner import _relativistic_build
+    opts = dict(opts)
+    init = opts.pop("init", None)
+    cls = make_sampler_class(RobbinsMonroStepSize, mixin, HMC)
+    return _relativistic_build(cls, _rel_model(), seed, shape=(3, 2), inner_axes=(1,), mass=1.0,
+                               light_speed=1.0, init=init, n_leapfrog=10, step_size=0.3,
+                               target_accept=0.8, **opts)
+
+
+def _rel_extract(s, st):
+    out = {"written": st.ham_params["T"], "log_mass": s._rm_log_mass,
+           "log_clip": np.asarray(s._rm_log_clip)}
+    if s._rm_ema is not None:
+        out["ema"] = s._rm_ema.value()
+    return out
+
+
+def _rel_pairs(stream, out):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        p = {"written": (st.ham_params["T"], o["written"]), "log_mass": (a["log_mass"],
+             o["log_mass"]), "log_clip": (a["log_clip"], o["log_clip"])}
+        if "ema" in o:
+            p["ema"] = (np.exp(a["ema"]), o["ema"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("case", list(REL_CASES))
+def test_relativistic_mass_port_replays_the_legacy_adaptation(case, x64):
+    from mimcs.adaptation import RelativisticMassAdaptation as Ported
+    opts = REL_CASES[case]
+    ref = _rel_case(legacy.RelativisticMassAdaptation, opts)
+    stream = capture(ref, 300, _rel_extract)
+    if case == "far_start":        # the clip must bind somewhere, or the case tests nothing new
+        clip = np.asarray([o["log_clip"] for o in stream.out])
+        assert np.any(np.diff(clip) > 0), "the clip never bound"
+    ad = _ported_adapter(_rel_case(Ported, opts), Ported)
+    got = worst(_rel_pairs(stream, replay(ad, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ad.clip_frac += 0.01
+    control = worst(_rel_pairs(stream, replay(ad, stream)))
+    assert control["written"] > 1e-6, control
+
+
+# --- round 3: the Hessian softness -------------------------------------------------------------- #
+
+def _double_well():
+    """Two coupled double wells: the Hessian of ``sum (x^2 - 1)^2`` is ``12 x^2 - 4`` per
+    coordinate, so near the origin (the start) every eigenvalue is negative --- the adapter must
+    skip those draws and initialise late."""
+    return Model([EuclideanParameter("x", (2,))],
+                 {"lp": lambda p: -jnp.sum((p["x"] ** 2 - 1.0) ** 2) - 0.3 * p["x"][0] * p["x"][1]})
+
+
+def _softness_case(mixin, which, seed=1, pt=False):
+    from mimcs.adaptation import RobbinsMonroStepSize
+    from mimcs.hmc import DiagonalBlock, HessianMetric, RiemannianKinetic, default_potentials
+    from mimcs.testing import neal_funnel_blocks
+    if which == "funnel":
+        m = neal_funnel_blocks(dim=4).model
+        pots = default_potentials(m)
+        kins = [RiemannianKinetic(HessianMetric(pots), id="v", slices=[m.coord_block("v")]),
+                DiagonalBlock("x", m.coord_block("x"), [("v", m.coord_block("v"))],
+                              lambda d: jnp.exp(-d["v"]))]
+        kid = "v"
+    else:
+        m = _double_well()
+        kins = [RiemannianKinetic(HessianMetric(default_potentials(m)), id="T")]
+        kid = "T"
+    if pt:
+        from mimcs.pt import parallel_tempering
+        return parallel_tempering(m, betas=[1.0, 0.45, 0.2], adapt_ladder=False, kinetics=kins,
+                                  adapt_mixins=(mixin,), step_size=0.2, seed=seed), kid
+    cls = make_sampler_class(RobbinsMonroStepSize, mixin, NUTS)
+    return cls(m, init_position=m.default_sample(), kinetics=kins, step_size=0.3, seed=seed,
+               target_accept=0.8), kid
+
+
+def _softness_extract(kid):
+    def ext(s, st):
+        lq = s._softness_log_q
+        return {"written": st.ham_params[kid]["log_softness"],
+                "has_q": np.asarray(kid in lq), "log_q": np.asarray(lq.get(kid, np.nan))}
+    return ext
+
+
+def _softness_pairs(stream, out, kid):
+    pairs = []
+    for (st, a, _), o in zip(out, stream.out):
+        b = a["blocks"][kid]
+        assert bool(b["has_q"]) == bool(o["has_q"])
+        p = {"written": (st.ham_params[kid]["log_softness"], o["written"])}
+        if bool(o["has_q"]):
+            p["log_q"] = (b["log_q"], o["log_q"])
+        pairs.append(p)
+    return pairs
+
+
+@pytest.mark.parametrize("which", ["funnel", "double_well"])
+def test_softness_port_replays_the_legacy_adaptation(which, x64):
+    from mimcs.adaptation import HessianSoftnessAdaptation as Ported
+    ref, kid = _softness_case(legacy.HessianSoftnessAdaptation, which)
+    stream = capture(ref, 200, _softness_extract(kid))
+    if which == "double_well":     # the skip branch and a late initialisation are exercised
+        assert not stream.out[0]["has_q"] and stream.out[-1]["has_q"], "no late init: vacuous"
+    ad = _ported_adapter(_softness_case(Ported, which)[0], Ported)
+    got = worst(_softness_pairs(stream, replay(ad, stream), kid))
+    assert max(got.values()) <= 1e-10, got
+    ad.kappa += 0.01
+    control = worst(_softness_pairs(stream, replay(ad, stream), kid))
+    assert control["written"] > 1e-6, control
+
+
+def test_softness_port_on_pt_hosts_replays_every_rung(x64):
+    """Each rung's spectrum is that of its own tempered target (beta in the host's context)."""
+    from _replay import capture_hosts
+    from mimcs.adaptation import HessianSoftnessAdaptation as Ported
+    ref, kid = _softness_case(legacy.HessianSoftnessAdaptation, "double_well", pt=True)
+    streams = capture_hosts(ref, 100, _softness_extract(kid))
+    ported, _ = _softness_case(Ported, "double_well", pt=True)
+    for k, stream in enumerate(streams):
+        ad = ported._adapt_hosts[k]._adapter_of(Ported)
+        got = worst(_softness_pairs(stream, replay(ad, stream), kid))
+        assert max(got.values()) <= 1e-10, (k, got)
+
+
+# --- round 3: centering ------------------------------------------------------------------------- #
+
+def _centered_model(which):
+    from mimcs.model import BoundedParameter, UnitVectorParameter
+    mean = jnp.asarray([5.0, -3.0, 10.0])
+    prec = jnp.asarray(np.linalg.inv([[2.0, 0.8, 0.1], [0.8, 1.0, 0.0], [0.1, 0.0, 0.5]]))
+
+    def gauss(p):
+        d = p["x"] - mean
+        return -0.5 * d @ prec @ d
+
+    if which == "gauss":
+        return Model([EuclideanParameter("x", (3,), centered=True)], {"lp": gauss})
+    if which == "bounded":       # a logit link: a Beta(20, 5)-like mass near 0.8, centered
+        return Model([EuclideanParameter("x", (3,), centered=True),
+                      BoundedParameter("r", (2,), lower=0.0, upper=1.0, centered=True)],
+                     {"lp": gauss, "r": lambda p: jnp.sum(19.0 * jnp.log(p["r"])
+                                                          + 4.0 * jnp.log1p(-p["r"]))})
+    mu = jnp.asarray([0.0, 0.6, 0.8])  # "unit_vector": a centered Gaussian and an adaptive vMF
+    return Model([EuclideanParameter("x", (3,), centered=True), UnitVectorParameter("u", 3)],
+                 {"lp": gauss, "u": lambda p: 5.0 * p["u"] @ mu})
+
+
+CENTER_CASES = {"mean": ("mean", "gauss"), "robust": ("robust", "gauss"),
+                "bounded": ("robust", "bounded"), "unit_vector": ("mean", "unit_vector")}
+
+
+def _center_case(mixins, case, seed=1):
+    est, which = CENTER_CASES[case]
+    m = _centered_model(which)
+    cls = make_sampler_class(*mixins, NUTS)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.2, target_accept=0.8,
+               center_min_samples=20, unit_vector_min_samples=20)
+
+
+def _center_mixins(case, mod):
+    est, which = CENTER_CASES[case]
+    c = mod.CenteringAdaptation if est == "mean" else mod.RobustCenteringAdaptation
+    return (c, mod.UnitVectorCenteringAdaptation) if which == "unit_vector" else (c,)
+
+
+def _center_extract(s, st):
+    return {"coordinate": st.coordinate, "log_prob": st.log_prob,
+            "grads": np.concatenate([np.ravel(g) for g in st.potential_grads.values()]),
+            "hyper": np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.chart_hyperparams)])}
+
+
+def _replay_chain(adapters, stream):
+    """``replay`` for several adapters run in order each iteration (base-first, as the chain
+    runs them): ``[(state, [a, ...]), ...]``."""
+    from mimcs.samplers.adapters import StepInfo
+    steps = [jax.jit(ad.step) for ad in adapters]
+    a = [ad.init(stream.raw[0]) for ad in adapters]
+    out = []
+    for p, r in zip(stream.pre, stream.raw):
+        st = r
+        for j, step in enumerate(steps):
+            a[j], st, _ = step(a[j], st, StepInfo(pre=p, raw=r))
+        out.append(jax.device_get((st, list(a))))
+    return out
+
+
+def _center_pairs(stream, out):
+    return [{"coordinate": (st.coordinate, o["coordinate"]), "log_prob": (st.log_prob, o["log_prob"]),
+             "grads": (np.concatenate([np.ravel(g) for g in st.potential_grads.values()]), o["grads"]),
+             "hyper": (np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.chart_hyperparams)]),
+                       o["hyper"])}
+            for (st, _), o in zip(out, stream.out)]
+
+
+@pytest.mark.parametrize("case", list(CENTER_CASES))
+def test_centering_port_replays_the_legacy_adaptation(case, x64):
+    import mimcs.adaptation as A
+    ref = _center_case(_center_mixins(case, legacy), case)
+    stream = capture(ref, 200, _center_extract)
+    ported = _center_case(_center_mixins(case, A), case)
+    ads = ported._adapters()                                       # base-first: the chain order
+    assert [ad.name for ad in ads][-1] == "centering"
+    got = worst(_center_pairs(stream, _replay_chain(ads, stream)))
+    assert max(got.values()) <= 1e-10, got
+    ads[-1].kappa += 0.01
+    control = worst(_center_pairs(stream, _replay_chain(ads, stream)))
+    assert control["hyper"] > 1e-6 and control["coordinate"] > 1e-6, control
+
+
+# --- round 3: the random-walk proposal covariance ----------------------------------------------- #
+
+def _rwmh_case(mixin, seed=1):
+    from mimcs.adaptation import RobbinsMonroStepSize
+    from mimcs.samplers import RandomWalkMH
+    m = _gauss4()
+    cls = make_sampler_class(RobbinsMonroStepSize, mixin, RandomWalkMH)
+    return cls(m, init_position=m.default_sample(), seed=seed, step_size=0.5, target_accept=0.3,
+               cov_min_samples=20)
+
+
+def test_proposal_covariance_port_replays_the_legacy_adaptation(x64):
+    from mimcs.adaptation import DiagonalCovarianceAdaptation as Ported
+    ext = lambda s, st: {"scale": st.proposal_scale, "mean": s._cov_mean, "var": s._cov_var}
+    stream = capture(_rwmh_case(legacy.DiagonalCovarianceAdaptation), 400, ext)
+
+    def pairs(ad):
+        return [{"scale": (st.proposal_scale, o["scale"]), "mean": (a["mean"], o["mean"]),
+                 "var": (a["var"], o["var"])}
+                for (st, a, _), o in zip(replay(ad, stream), stream.out)]
+
+    ad = _ported_adapter(_rwmh_case(Ported), Ported)
+    got = worst(pairs(ad))
+    assert max(got.values()) <= 1e-10, got
+    ad.kappa += 0.01
+    control = worst(pairs(ad))
+    assert control["scale"] > 1e-6, control
+
+
+# --- round 3 at float32 ------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("case", ["covariance:diagonal", "covariance:ema_dense", "relativistic:ema",
+                                  "softness:funnel", "centering:robust", "centering:unit_vector",
+                                  "proposal_cov"])
+def test_round_three_float32_adaptation_tracks_the_float64_reference(case, x64):
+    """Round 3 at float32 against the float64 legacy reference (300 iterations): the written
+    parameters within 1e-5 on these benign targets. For centering that is the chart's (mu, sigma);
+    its *coordinate* ``(z - mu) / sigma`` cancels in float32 when |mu| >> sigma (here |mu| = 10,
+    TODO item 30), so it is held in absolute terms --- measured <= 8.6e-6 standard deviations, a
+    few ulps of z, while its normwise relative error reaches 3e-5 on iterations where the whole
+    coordinate is near 0."""
+    from _replay import to_f32
+    import mimcs.adaptation as A
+    kind, _, name = case.partition(":")
+    chain = None
+    if kind == "covariance":
+        stream = capture(_cov_case(legacy.MassMatrixAdaptation, COV_CASES[name]), 300,
+                         _cov_extract)
+        ad = _ported_adapter(_cov_case(A.MassMatrixAdaptation, COV_CASES[name]),
+                             A.MassMatrixAdaptation)
+        pairs, keys = (lambda out: _cov_pairs(stream, out)), ("written",)
+    elif kind == "relativistic":
+        stream = capture(_rel_case(legacy.RelativisticMassAdaptation, REL_CASES[name]), 300,
+                         _rel_extract)
+        ad = _ported_adapter(_rel_case(A.RelativisticMassAdaptation, REL_CASES[name]),
+                             A.RelativisticMassAdaptation)
+        pairs, keys = (lambda out: _rel_pairs(stream, out)), ("written",)
+    elif kind == "softness":
+        ref, kid = _softness_case(legacy.HessianSoftnessAdaptation, name)
+        stream = capture(ref, 300, _softness_extract(kid))
+        ad = _ported_adapter(_softness_case(A.HessianSoftnessAdaptation, name)[0],
+                             A.HessianSoftnessAdaptation)
+        pairs, keys = (lambda out: _softness_pairs(stream, out, kid)), ("written",)
+    elif kind == "centering":
+        stream = capture(_center_case(_center_mixins(name, legacy), name), 300, _center_extract)
+        chain = _center_case(_center_mixins(name, A), name)._adapters()
+        pairs, keys = (lambda out: _center_pairs(stream, out)), ("hyper",)
+    else:
+        ext = lambda s, st: {"scale": st.proposal_scale}
+        stream = capture(_rwmh_case(legacy.DiagonalCovarianceAdaptation), 300, ext)
+        ad = _ported_adapter(_rwmh_case(A.DiagonalCovarianceAdaptation),
+                             A.DiagonalCovarianceAdaptation)
+        pairs = lambda out: [{"written": (st.proposal_scale, o["scale"])}
+                             for (st, _, _), o in zip(out, stream.out)]
+        keys = ("written",)
+    config.enable_x64(False)
+    if chain is not None:
+        out = _replay_chain(chain, Stream([to_f32(q) for q in stream.pre], [to_f32(r) for r in stream.raw],
+                                          stream.out))
+    else:
+        out = replay(ad, stream, cast=to_f32)
+    got = worst(pairs(out))
+    assert all(got[k] <= 1e-5 for k in keys), got
+    if kind == "centering":
+        err = max(np.max(np.abs(np.asarray(st.coordinate, np.float64) - o["coordinate"]))
+                  for (st, _), o in zip(out, stream.out))
+        assert err <= 2e-5, err

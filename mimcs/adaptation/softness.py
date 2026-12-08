@@ -23,45 +23,91 @@ the shared Robbins--Monro ``(n + n0)^{-kappa}`` (``softness_adapt_kappa`` / ``so
 in ``algo_kwargs``). ``1/b`` lives in ``ham_params[id]["log_softness"]`` and is frozen, like every
 adapted quantity, when warmup ends --- the last iterate *is* the running quantile estimate, so there
 is no separate average to freeze.
+
+The running quantile per block is the state of an :class:`~mimcs.samplers.adapters.Adapter` (pure
+JAX: the spectrum is computed in-graph, so the update can run inside the kernel's compiled
+program, and the quantile of the positive eigenvalues is a ``nanquantile`` over the masked
+spectrum, numpy's linear interpolation).
 """
 
 from __future__ import annotations
 
 import math
 
-import jax
-import numpy as np
 import jax.numpy as jnp
+import numpy as np
 
 from .._logging import get_logger
-from ..samplers.base import Phase
-from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
+from ..samplers.adapters import Adapter, adapter_mixin
+from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 
 log = get_logger(__name__)
 
 
+class _SoftnessAdapter(Adapter):
+    """Per Hessian-metric block: the block spectrum at the draw, then the running log-quantile of
+    its positive eigenvalues (initialised at the first draw that has any), written as
+    ``log_softness = log q - log softness_ratio``. A draw with no positive eigenvalue leaves the
+    block unchanged."""
+
+    name = "softness"
+
+    def __init__(self, owner, blocks, *, n0, kappa):
+        self.owner, self.blocks = owner, blocks
+        self.n0, self.kappa = n0, kappa
+
+    def init(self, state):
+        z = jnp.zeros((), float)
+        return {"count": jnp.zeros((), jnp.int32),
+                "blocks": {k.id: {"log_q": z, "first_log_q": z, "has_q": jnp.zeros((), bool)}
+                           for k in self.blocks}}
+
+    def step(self, a, state, info):
+        if not self.blocks:
+            return a, state, {}
+        count = a["count"] + 1
+        gain = (count + self.n0) ** (-self.kappa)
+        # The context the kernel integrated with --- charts, labels and all --- but no kinetic
+        # cache (the spectrum reads the potentials only).
+        ctx = self.owner.context(state, kinetic_cache=False)
+        blocks, hp = {}, dict(state.ham_params)
+        for k in self.blocks:
+            metric, b = k.metric, a["blocks"][k.id]
+            lam = k.spectrum(state.coordinate, ctx)
+            pos = jnp.isfinite(lam) & (lam > 0)
+            n_pos = jnp.sum(pos)
+            first = jnp.log(jnp.nanquantile(jnp.where(pos, lam, jnp.nan),
+                                            metric.softness_quantile))
+            frac = jnp.sum(pos & (lam > jnp.exp(b["log_q"]))) / jnp.maximum(n_pos, 1)
+            stepped = b["log_q"] + gain * (frac - (1.0 - metric.softness_quantile))
+            live = n_pos > 0
+            log_q = jnp.where(live, jnp.where(b["has_q"], stepped, first), b["log_q"])
+            blocks[k.id] = {"log_q": log_q, "has_q": b["has_q"] | live,
+                            "first_log_q": jnp.where(live & ~b["has_q"], first,
+                                                     b["first_log_q"])}
+            params = dict(hp[k.id])
+            old = params["log_softness"]
+            new = jnp.asarray(log_q - math.log(metric.softness_ratio), jnp.result_type(old))
+            params["log_softness"] = jnp.where(live, new, old)
+            hp[k.id] = params
+        return {"count": count, "blocks": blocks}, state._replace(ham_params=hp), {}
+
+
+@adapter_mixin(lambda owner: owner._make_softness_adapter())
 class HessianSoftnessAdaptation:
     """Mixin: adapt each Hessian-metric block's softness ``1/b`` during warmup."""
 
     def _init_hooks(self, **kwargs):
         self._softness_kappa = float(kwargs.get("softness_adapt_kappa", DEFAULT_KAPPA))
         self._softness_n0 = float(kwargs.get("softness_adapt_n0", DEFAULT_N0))
-        self._softness_count = 0
-        self._softness_log_q: dict = {}         # running log-quantile per block id
         super()._init_hooks(**kwargs)
 
     def _softness_blocks(self):
         return [k for k in self.kinetics if getattr(k, "adapts_softness", False)]
 
-    @staticmethod
-    def _spectrum_fn(block):
-        """The block's jitted spectrum, cached **on the kinetic**: under parallel tempering K
-        adaptation hosts share one inner kinetic, and a per-host cache would compile it K times."""
-        fn = getattr(block, "_softness_spectrum_jit", None)
-        if fn is None:
-            fn = jax.jit(lambda q, ctx: block.spectrum(q, ctx))
-            block._softness_spectrum_jit = fn
-        return fn
+    def _make_softness_adapter(self) -> _SoftnessAdapter:
+        return _SoftnessAdapter(self, self._softness_blocks(), n0=self._softness_n0,
+                                kappa=self._softness_kappa)
 
     def _softness_where(self) -> str:
         """`` at rung k`` on a parallel-tempering adaptation host, empty otherwise."""
@@ -74,51 +120,35 @@ class HessianSoftnessAdaptation:
         v = np.exp(np.asarray(self.state.ham_params[block_id]["log_softness"]))
         return float(v) if v.ndim == 0 else v
 
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-        blocks = self._softness_blocks()
-        if not blocks:
-            return state
-        self._softness_count += 1
-        gain = rm_gain(self._softness_count, self._softness_n0, self._softness_kappa)
-        # The context the kernel integrated with --- charts, labels and all --- but no kinetic cache
-        # (the spectrum reads the potentials only).
-        ctx = self.context(state, kinetic_cache=False)
-        new_ham = dict(state.ham_params)
-        for k in blocks:
-            metric = k.metric
-            lam = np.asarray(self._spectrum_fn(k)(state.coordinate, ctx), dtype=float)
-            pos = lam[np.isfinite(lam) & (lam > 0)]
-            if pos.size == 0:
-                continue
-            target = 1.0 - metric.softness_quantile
-            log_q = self._softness_log_q.get(k.id)
-            if log_q is None:
-                log_q = math.log(float(np.quantile(pos, metric.softness_quantile)))
-                log.debug("softness adaptation started on block %r%s: first spectrum %s, 1/b "
-                          "starts at %.4g", k.id, self._softness_where(),
-                          np.array2string(lam, precision=3),
-                          math.exp(log_q) / metric.softness_ratio)
-            else:
-                log_q += gain * (float(np.mean(pos > math.exp(log_q))) - target)
-            self._softness_log_q[k.id] = log_q
-            params = dict(new_ham[k.id])
-            params["log_softness"] = jnp.asarray(log_q - math.log(metric.softness_ratio), float)
-            new_ham[k.id] = params
-        return state._replace(ham_params=new_ham)
+    # --- host views, under the legacy attribute names ---
 
-    def _finalize_hooks(self, state):
-        state = super()._finalize_hooks(state)
+    @property
+    def _softness_count(self) -> int:
+        a = self.adaptation_state("softness")
+        return 0 if a is None else int(a["count"])
+
+    @property
+    def _softness_log_q(self) -> dict:
+        """``{block id: running log-quantile}`` for every block that has started adapting."""
+        a = self.adaptation_state("softness")
+        if a is None:
+            return {}
+        return {kid: float(b["log_q"]) for kid, b in a["blocks"].items() if bool(b["has_q"])}
+
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("softness")
+        if a is None:
+            return
         for k in self._softness_blocks():
-            if k.id in self._softness_log_q:
+            b = a["blocks"][k.id]
+            if bool(b["has_q"]):
+                ratio = math.log(k.metric.softness_ratio)
                 log.info("Hessian metric %r%s: softness 1/b frozen at %.4g after %d warmup "
-                         "update(s)", k.id, self._softness_where(),
-                         float(np.exp(np.asarray(state.ham_params[k.id]["log_softness"]))),
-                         self._softness_count)
+                         "update(s) (it started at %.4g)", k.id, self._softness_where(),
+                         math.exp(float(b["log_q"]) - ratio), self._softness_count,
+                         math.exp(float(b["first_log_q"]) - ratio))
             else:
                 log.warning("Hessian metric %r%s: no warmup draw had a positive curvature in "
                             "this block, so its softness 1/b was never adapted and stays at its "
                             "initial value", k.id, self._softness_where())
-        return state

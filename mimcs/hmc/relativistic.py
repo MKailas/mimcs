@@ -90,14 +90,14 @@ class RelativisticKinetic(KineticHamiltonian):
     def _masses(self, ctx):
         if ctx is not None and ctx.ham_params.get(self.id) is not None:
             return ctx.ham_params[self.id]                  # (n_particles,)
-        return jnp.full((self._n_particles,), self.m)
+        return jnp.full((self._n_particles,), self.m, float)
 
     def _mass_broadcast(self, ctx):
         m = self._masses(ctx).reshape(self._outer_shape)
         return jnp.expand_dims(m, self.inner_axes)          # 1 on the inner axes
 
     def initial_mass_params(self, dim):
-        return jnp.full((self._n_particles,), self.m)
+        return jnp.full((self._n_particles,), self.m, float)
 
     # --- (u, m) -> radius inverse-CDF table --------------------------------- #
 

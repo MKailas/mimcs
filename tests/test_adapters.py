@@ -405,8 +405,8 @@ def test_compile_compiles_the_one_program_both_phases_run():
 
 
 def test_unit_vector_centering_runs_fused_as_the_deepest_adaptation():
-    """The unit-vector chart fit sits deepest in the testing builder (below the legacy covariance
-    mass), so it fuses: its relabel and potential reseed run inside the kernel's program."""
+    """The unit-vector chart fit sits deepest in the testing builder (below the covariance mass),
+    and fuses: its relabel and potential reseed run inside the kernel's program."""
     from mimcs.adaptation import UnitVectorCenteringAdaptation
     from mimcs.testing import nuts, von_mises_fisher
     s = nuts(unit_vector_center=True, unit_vector_min_samples=10)(von_mises_fisher().model, 0)
@@ -428,3 +428,51 @@ def test_factory_low_rank_and_shaped_blocks_fuse_with_the_rest():
     assert sorted(a.name for a in s._fused()) == ["lowrank", "metric", "score_mass", "step_size"]
     s = cases["geometric_shaped"][0]()
     assert sorted(a.name for a in s._fused()) == ["score_mass", "shaped", "step_size"]
+
+
+def test_every_library_adaptation_is_an_adapter():
+    """Round 3 ported the last legacy adaptations: nothing exported from ``mimcs.adaptation``
+    defines a legacy ``_postprocess_hooks`` except the termination mixins (which only observe)."""
+    import mimcs.adaptation as A
+    from mimcs.samplers.adapters import is_adapter_hook
+    legacy = []
+    for name in A.__all__:
+        cls = getattr(A, name)
+        if not isinstance(cls, type) or name in ("GelmanRubinTermination", "ClassifierTermination"):
+            continue
+        hook = getattr(cls, "_postprocess_hooks", None)
+        if hook is not None and not is_adapter_hook(hook):
+            legacy.append(name)
+    assert legacy == []
+
+
+def test_round_three_samplers_fuse_their_whole_adaptation():
+    """The covariance mass, the centering (with the score mass above it), the Hessian softness,
+    the relativistic mass and adaptive random-walk Metropolis: every adapter runs inside the
+    kernel's program, and a short warmup runs."""
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).parent))
+    from _golden_stage1_capture import golden_cases
+    from mimcs.factory import default_spec
+    from mimcs.testing import adaptive_mh, correlated_gaussian, relativistic_hmc
+    cases = golden_cases()
+    s = cases["centering"][0]()
+    assert {a.name for a in s._fused()} >= {"centering", "score_mass", "step_size"}
+    assert {a.name for a in s._fused()} == {a.name for a in s._adapters()}
+    model = correlated_gaussian().model
+    spec = default_spec(model)
+    spec.mass_adapt, spec.terminate = "covariance", None
+    from mimcs.adaptation import HessianSoftnessAdaptation, RobbinsMonroStepSize
+    from mimcs.hmc import HessianMetric, NUTS, RiemannianKinetic, default_potentials
+    soft = make_sampler_class(RobbinsMonroStepSize, HessianSoftnessAdaptation, NUTS)(
+        model, init_position=model.default_sample(), seed=0, step_size=0.3, target_accept=0.8,
+        kinetics=[RiemannianKinetic(HessianMetric(default_potentials(model)), id="T")])
+    samplers = [spec.build(seed=0), soft,
+                relativistic_hmc(mass_adapt=True, n_leapfrog=5)(model, 0),
+                adaptive_mh()(model, 0)]
+    for s in samplers:
+        names = {a.name for a in s._adapters()}
+        assert names and {a.name for a in s._fused()} == names, (type(s).__name__, names)
+        s.warmup(60)
+    assert {"covariance_mass", "softness", "relativistic_mass", "proposal_cov"} <= set().union(
+        *({a.name for a in s._adapters()} for s in samplers))

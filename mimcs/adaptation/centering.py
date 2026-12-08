@@ -31,15 +31,21 @@ adds little.)
 Changing a chart relabels the coordinate of a fixed physical point, so on each update the
 mixin recomputes the coordinate from the (unchanged) sample and refreshes the cached
 potential values/gradients at the new coordinate. Adaptation runs during warmup only.
+
+The estimators and the count are the state of an :class:`~mimcs.samplers.adapters.Adapter` (pure
+JAX, runnable inside the kernel's compiled program): the recharting and the potential reseed run
+in-graph, under a ``lax.cond`` that skips them until ``center_min_samples`` draws are in, as the
+unit-vector chart adaptation does.
 """
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 from .._logging import get_logger
-from ..samplers.base import Phase
-from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
+from ..samplers.adapters import Adapter, adapter_mixin
+from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 
 log = get_logger(__name__)
 
@@ -48,12 +54,58 @@ log = get_logger(__name__)
 MAD_TO_STD = 1.0 / 0.6744897501960817
 
 
+class _CenteringAdapter(Adapter):
+    """The link value ``z`` (the coordinate under the identity standardization), folded into the
+    owner's location/scale estimator; past ``min_samples``, the centered slices recharted to
+    ``(z - mu) / sigma`` and the potentials reseeded there, the sample held fixed."""
+
+    name = "centering"
+
+    def __init__(self, owner, params, identity, *, min_samples, n0, kappa, floor):
+        self.owner, self.params, self.identity = owner, params, identity
+        self.min_samples, self.n0, self.kappa, self.floor = min_samples, n0, kappa, floor
+
+    def init(self, state):
+        z = jnp.zeros(state.coordinate.shape, float)
+        return {"count": jnp.zeros((), jnp.int32), "est": self.owner._center_init(z)}
+
+    def step(self, a, state, info):
+        if not self.params:
+            return a, state, {}
+        owner = self.owner
+        # The link value z = link(x): the coordinate under identity standardization.
+        z = owner.model.sample_to_coordinate(state.sample, self.identity, state.chart_indices)
+        count = a["count"] + 1
+        gain = (count + self.n0) ** (-self.kappa)
+        est = owner._center_update(a["est"], z, gain)
+
+        def rechart(state):
+            mu, sigma = owner._center_location_scale(est, self.floor)
+            hyper = list(state.chart_hyperparams)
+            # Rebuild from the live coordinate and touch only the centered slices. Starting from
+            # ``z`` instead would be equivalent for a fixed chart, but ``z`` is computed under the
+            # *initial* hyperparameters, so for any other adaptive chart (a unit vector's pole,
+            # say) it is a stale coordinate --- writing it back would silently move the chain.
+            coord = state.coordinate
+            for i, lo, hi in self.params:
+                mu_i, sigma_i = mu[lo:hi], sigma[lo:hi]
+                hyper[i] = (mu_i, sigma_i)
+                coord = coord.at[lo:hi].set((z[lo:hi] - mu_i) / sigma_i)
+            new = owner.state_at_coordinate(state, coord, sample=state.sample,
+                                            hyperparams=tuple(hyper))
+            return jax.tree.map(lambda n, o: jnp.asarray(n, jnp.result_type(o)), new, state)
+
+        state = jax.lax.cond(count > self.min_samples, rechart, lambda s: s, state)
+        return {"count": count, "est": est}, state, {}
+
+
+@adapter_mixin(lambda owner: owner._make_centering_adapter())
 class _CenteringBase:
     """Shared machinery: locate the centered parameters, run the estimator, rechart.
 
-    Subclasses supply the location/scale estimator via ``_center_init`` (allocate state from the
-    first link value ``z``), ``_center_update`` (fold ``z`` in with the current gain) and
-    ``_center_location_scale`` (return the ``(mu, sigma)`` vectors to standardize with).
+    Subclasses supply the location/scale estimator as pure functions of its state: ``_center_init``
+    (the state, shaped like the link value ``z``), ``_center_update`` (fold ``z`` in with the
+    current gain) and ``_center_location_scale`` (the ``(mu, sigma)`` vectors to standardize with).
     """
 
     #: which location/scale estimator the subclass uses, for the log message.
@@ -72,8 +124,6 @@ class _CenteringBase:
             for i, p in enumerate(self.model.parameters)
             if getattr(p, "centered", False)]
         self._identity_hyperparams = self.model.init_chart_hyperparams()
-        self._center_count = 0
-        self._center_ready = False
         super()._init_hooks(**kwargs)
         if self._center_params:
             log.debug("centering adaptation (%s): standardizing %d parameter(s) %s from "
@@ -84,42 +134,25 @@ class _CenteringBase:
             log.debug("centering adaptation (%s): inert --- the model declares no "
                       "centered=True parameter", self._estimator_name)
 
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP or not self._center_params:
-            return state
+    def _make_centering_adapter(self) -> _CenteringAdapter:
+        return _CenteringAdapter(self, self._center_params, self._identity_hyperparams,
+                                 min_samples=self._center_min_samples, n0=self._center_n0,
+                                 kappa=self._center_kappa, floor=self._center_floor)
 
-        # The link value z = link(x): the coordinate under identity standardization.
-        z = self.model.sample_to_coordinate(
-            state.sample, self._identity_hyperparams, state.chart_indices)
-        if not self._center_ready:
-            self._center_init(z)
-            self._center_ready = True
+    # --- host views ---
 
-        self._center_count += 1
-        gain = rm_gain(self._center_count, self._center_n0, self._center_kappa)
-        self._center_update(z, gain)
+    @property
+    def _center_count(self) -> int:
+        a = self.adaptation_state("centering")
+        return 0 if a is None else int(a["count"])
 
-        if self._center_count <= self._center_min_samples:
-            return state
+    @property
+    def _center_ready(self) -> bool:
+        return self.adaptation_state("centering") is not None
 
-        mu, sigma = self._center_location_scale()
-        new_hyperparams = list(state.chart_hyperparams)
-        # Rebuild from the live coordinate and touch only the centered slices. Starting from
-        # ``z`` instead would be equivalent for a fixed chart, but ``z`` is computed under the
-        # *initial* hyperparameters, so for any other adaptive chart (a unit vector's pole, say)
-        # it is a stale coordinate --- writing it back would silently move the chain.
-        new_coordinate = state.coordinate
-        for i, lo, hi in self._center_params:
-            mu_i, sigma_i = mu[lo:hi], sigma[lo:hi]
-            new_hyperparams[i] = (mu_i, sigma_i)
-            new_coordinate = new_coordinate.at[lo:hi].set((z[lo:hi] - mu_i) / sigma_i)
-        return self._recharted_state(state, tuple(new_hyperparams), new_coordinate)
-
-    def _recharted_state(self, state, new_hyperparams, new_coordinate):
-        """Refresh the cached densities at the new chart (keeps the sample fixed)."""
-        return self.state_at_coordinate(
-            state, new_coordinate, sample=state.sample, hyperparams=new_hyperparams)
+    def _center_estimate(self, key):
+        a = self.adaptation_state("centering")
+        return None if a is None else a["est"][key]
 
 
 class CenteringAdaptation(_CenteringBase):
@@ -127,17 +160,27 @@ class CenteringAdaptation(_CenteringBase):
 
     _estimator_name = "mean/sd"
 
-    def _center_init(self, z):
-        self._center_mean = jnp.zeros_like(z)
-        self._center_var = jnp.ones_like(z)
+    @staticmethod
+    def _center_init(z):
+        return {"mean": jnp.zeros_like(z), "var": jnp.ones_like(z)}
 
-    def _center_update(self, z, gain):
-        delta = z - self._center_mean
-        self._center_mean = self._center_mean + gain * delta
-        self._center_var = self._center_var + gain * (delta ** 2 - self._center_var)
+    @staticmethod
+    def _center_update(est, z, gain):
+        delta = z - est["mean"]
+        return {"mean": est["mean"] + gain * delta,
+                "var": est["var"] + gain * (delta ** 2 - est["var"])}
 
-    def _center_location_scale(self):
-        return self._center_mean, jnp.sqrt(self._center_var + self._center_floor)
+    @staticmethod
+    def _center_location_scale(est, floor):
+        return est["mean"], jnp.sqrt(est["var"] + floor)
+
+    @property
+    def _center_mean(self):
+        return self._center_estimate("mean")
+
+    @property
+    def _center_var(self):
+        return self._center_estimate("var")
 
 
 class RobustCenteringAdaptation(_CenteringBase):
@@ -169,18 +212,28 @@ class RobustCenteringAdaptation(_CenteringBase):
 
     _estimator_name = "median/MAD"
 
-    def _center_init(self, z):
-        self._rc_median = jnp.zeros_like(z)
-        self._rc_log_mad = jnp.zeros_like(z)          # log MAD; s = 1 at start
+    @staticmethod
+    def _center_init(z):
+        return {"median": jnp.zeros_like(z), "log_mad": jnp.zeros_like(z)}   # s = 1 at start
 
-    def _center_update(self, z, gain):
-        m = self._rc_median
-        s = jnp.exp(self._rc_log_mad)
-        above = (z > m).astype(z.dtype)               # 1[z > m]
-        self._rc_median = m + gain * s * (above - 0.5)                       # median step (scaled)
+    @staticmethod
+    def _center_update(est, z, gain):
+        m, log_mad = est["median"], est["log_mad"]
+        s = jnp.exp(log_mad)
+        above = (z > m).astype(z.dtype)                                      # 1[z > m]
         exceeds = (jnp.abs(z - m) > s).astype(z.dtype)                       # 1[|z - m| > s]
-        self._rc_log_mad = self._rc_log_mad + gain * (exceeds - 0.5)         # log-MAD step
+        return {"median": m + gain * s * (above - 0.5),                      # median step (scaled)
+                "log_mad": log_mad + gain * (exceeds - 0.5)}                 # log-MAD step
 
-    def _center_location_scale(self):
-        sigma = MAD_TO_STD * jnp.exp(self._rc_log_mad)
-        return self._rc_median, jnp.maximum(sigma, self._center_floor)
+    @staticmethod
+    def _center_location_scale(est, floor):
+        sigma = MAD_TO_STD * jnp.exp(est["log_mad"])
+        return est["median"], jnp.maximum(sigma, floor)
+
+    @property
+    def _rc_median(self):
+        return self._center_estimate("median")
+
+    @property
+    def _rc_log_mad(self):
+        return self._center_estimate("log_mad")
