@@ -47,6 +47,10 @@
   mixin with a legacy hook gets the old loop (`PerTemperatureHostLoop`). The ladder's in-graph
   gain differs from the host's by an ulp, so PT chains move: goldens `pt_blocks`, `pt_geo_labels`
   regenerated.
+- **Fused warmup reads the host in one wait.** With the adapters fused, termination and the
+  per-iteration record read the *adapted* state, but `postprocess` prefetched the raw one: three
+  device->host waits an iteration instead of Stage 1's one. It now prefetches the adapted state's
+  reads, step size and adapter records together. Values unchanged.
 
 ## v0.1.24
 
