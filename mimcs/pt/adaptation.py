@@ -17,8 +17,17 @@ integrated (doc 13). Either way the split is a reasonable one: a hot chain's tar
 *width is exactly what a mass matrix absorbs* --- temperature ``k``'s adapted mass captures its own
 scale, after which one shared step size suits them all.
 
-The host is deliberately not a full sampler: the mixins are only ever asked for their
-``_postprocess_hooks`` / ``_finalize_hooks``, never for a kernel, RNG or draws.
+The host is deliberately not a full sampler: the mixins are only ever asked for their adapters
+(and, on the fallback loop, their ``_postprocess_hooks`` / ``_finalize_hooks``), never for a kernel,
+RNG or draws.
+
+**One vmap over the rungs** (GPU warmup plan, point 4). When every per-temperature mixin is an
+:class:`~mimcs.samplers.adapters.Adapter` --- every in-tree one is --- :class:`PerTemperatureAdaptation`
+is itself an adapter: it builds each rung's view of the product state in-graph (its coordinate,
+gradients, mass parameters, labels, beta and its own pre-swap move) and runs host 0's adapters
+under one ``jax.vmap`` over the rungs, inside the kernel's compiled program. The hosts stay, as
+read-only views of their rung's slice (accessors, end-of-warmup reports). A mixin that still has a
+legacy hook falls back to :class:`PerTemperatureHostLoop`, the K-host loop.
 """
 
 from __future__ import annotations
@@ -33,8 +42,9 @@ from jax import Array
 from .._host import host_array
 from .._logging import get_logger
 from ..hmc.state import HamiltonianContext
-from ..samplers.adapters import AdapterRunner
+from ..samplers.adapters import Adapter, AdapterRunner, StepInfo, adapter_mixin, is_adapter_hook
 from ..samplers.base import Phase
+from .ladder import BETAS_KEY
 from .swaps import apply_swaps
 
 log = get_logger(__name__)
@@ -127,12 +137,54 @@ class _AdaptationHost(AdapterRunner):
         here (its ``finalize`` is jitted and cannot), so the host forwards it per rung."""
         return None
 
+    # --- a read-only view of the rung's slice, when the owner runs the rungs under one vmap ---
 
-class PerTemperatureAdaptation:
-    """Mixin: run ``adapt_mixins`` once per temperature and stack the results back.
+    def adaptation_state(self, name: str):
+        view = self.__dict__.get("_rung_view")
+        if view is None:
+            return super().adaptation_state(name)
+        owner, k = view
+        a = owner.adaptation_state(_PerTemperatureAdapter.name)
+        if a is None or name not in a:
+            return None
+        return jax.tree.map(lambda x: x[k], a[name])
 
-    Composed *below* the replica-exchange mixin, so it sees the state after a step and a swap.
-    """
+    def adaptation_records(self, name: str) -> dict:
+        view = self.__dict__.get("_rung_view")
+        if view is None:
+            return super().adaptation_records(name)
+        owner, k = view
+        prefix = name + "/"
+        return {key[len(prefix):]: v[:, k]
+                for key, v in owner.adaptation_records(_PerTemperatureAdapter.name).items()
+                if key.startswith(prefix)}
+
+
+def rung_endpoints(pre: Array, coordinate: Array, accepted, n_temperatures: int, n: int):
+    """Each rung's own move this iteration as ``(starts, ends)``, each ``(K, n)``: where its
+    trajectory began, and where it ended *before* the swap --- the sweep undone (it is a product
+    of disjoint transpositions, so applying it again inverts it). Pure; ``accepted`` may be
+    ``None`` (no swap diagnostics: the ends are the coordinate)."""
+    coords = coordinate.reshape(n_temperatures, n)
+    ends = coords if accepted is None else apply_swaps(coords, accepted)
+    return pre.reshape(n_temperatures, n), ends
+
+
+def rung_replaced(accepted: Array) -> Array:
+    """``(K,)`` bool: which rungs this iteration's swap sweep handed a different replica --- both
+    rungs of every accepted pair. Pure."""
+    accepted = jnp.asarray(accepted, bool)
+    return accepted | jnp.concatenate([jnp.zeros((1,), bool), accepted[:-1]])
+
+
+def _is_adapter_only(mixin) -> bool:
+    """Whether ``mixin`` does all its adaptation through adapters (no legacy hook in its MRO)."""
+    return all(is_adapter_hook(vars(c)[h]) for c in mixin.__mro__
+               for h in ("_postprocess_hooks", "_finalize_hooks") if h in vars(c))
+
+
+class _RungHosts:
+    """The K adaptation hosts, one per temperature, and their end-of-warmup reports."""
 
     def _init_hooks(self, **kwargs):
         super()._init_hooks(**kwargs)
@@ -148,6 +200,127 @@ class PerTemperatureAdaptation:
             self._adapt_hosts.append(host_cls(base_model, inner, self, rung=k, **kwargs))
         log.info("parallel tempering: per-temperature adaptation %s on %d temperature(s)",
                  [m.__name__ for m in mixins], self.n_temperatures)
+
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        """Each rung's mixins report too --- a ported mixin's warnings (a learned metric's skipped
+        non-finite steps, a softness never adapted) live in this hook, not in a jitted finalize."""
+        super()._warmup_end_hooks(completed, stopped)
+        for host in self._adapt_hosts:
+            host._warmup_end_hooks(completed, stopped)
+
+
+class _PerTemperatureAdapter(Adapter):
+    """Every rung's adapters under one ``jax.vmap``: the K hosts' work as one pure function.
+
+    The adapters are host 0's (they must not depend on the rung; in-tree the hosts differ only in
+    their ``_rung``, which is for messages). Each sees, as on a host, ``StepInfo(pre=None,
+    raw=<its rung's state as it reaches it>)``; their states and records carry a leading rung
+    axis."""
+
+    name = "per_temperature"
+
+    def __init__(self, owner):
+        hosts = owner._adapt_hosts
+        self.adapters = hosts[0]._adapters() if hosts else []
+        self.K, self.n = owner.n_temperatures, owner.model.base.coord_dim
+
+    # --- the rungs' view of the product state ---
+
+    def _rungs(self, state, pre=None, finalize=False):
+        """``(per, shared)``: the per-rung fields with a leading K axis, and the fields every rung
+        reads whole --- what ``PerTemperatureHostLoop._split_rungs`` slices one rung at a time."""
+        K, n = self.K, self.n
+        discrete = getattr(state, "discrete", None)
+        if discrete is not None and discrete.shape[0] == 0:
+            discrete = None
+        diagnostics = state.diagnostics or {}
+        per = {"coordinate": (jnp.zeros((K, n)) if finalize
+                              else state.coordinate.reshape(K, n)),
+               "ham_params": {kid: v for kid, v in state.ham_params.items() if kid != BETAS_KEY},
+               "potential_grads": {pid: g.reshape(K, n)
+                                   for pid, g in state.potential_grads.items()},
+               "discrete": None if discrete is None else discrete.reshape(K, -1),
+               "beta": state.ham_params.get(BETAS_KEY)}
+        accepted = diagnostics.get("swap_accepted")
+        if pre is not None and not finalize:
+            per["start"], per["end"] = rung_endpoints(pre.coordinate, state.coordinate, accepted,
+                                                      K, n)
+            per["replaced"] = (jnp.zeros((K,), bool) if accepted is None
+                               else rung_replaced(accepted))
+        shared = {"step_size": state.step_size, "diagnostics": diagnostics,
+                  "chart_hyperparams": state.chart_hyperparams,
+                  "chart_indices": state.chart_indices}
+        return per, shared
+
+    @staticmethod
+    def _sub(p, shared) -> "AdaptState":
+        return AdaptState(coordinate=p["coordinate"], ham_params=p["ham_params"],
+                          step_size=shared["step_size"], potential_grads=p["potential_grads"],
+                          diagnostics=shared["diagnostics"], discrete=p["discrete"],
+                          chart_hyperparams=shared["chart_hyperparams"],
+                          chart_indices=shared["chart_indices"], beta=p["beta"],
+                          start=p.get("start"), end=p.get("end"),
+                          replaced=p.get("replaced", False))
+
+    # --- the adapter ---
+
+    def init(self, state):
+        per, shared = self._rungs(state)
+        return jax.vmap(lambda p: {ad.name: ad.init(self._sub(p, shared))
+                                   for ad in self.adapters})(per)
+
+    def step(self, a, state, info):
+        if not self.adapters:
+            return a, state, {}
+        per, shared = self._rungs(state, info.pre)
+
+        def one(a_k, p):
+            sub, out, recs = self._sub(p, shared), {}, {}
+            for ad in self.adapters:
+                out[ad.name], sub, rec = ad.step(a_k[ad.name], sub, StepInfo(pre=None, raw=sub))
+                recs.update({f"{ad.name}/{key}": v for key, v in rec.items()})
+            return out, sub.ham_params, recs
+
+        a, params, recs = jax.vmap(one)(a, per)
+        return a, state._replace(ham_params={**state.ham_params, **params}), recs
+
+    def finalize(self, a, state):
+        if not self.adapters:
+            return state
+        per, shared = self._rungs(state, finalize=True)
+
+        def one(a_k, p):
+            sub = self._sub(p, shared)
+            for ad in self.adapters:
+                sub = ad.finalize(a_k[ad.name], sub)
+            return sub.ham_params
+
+        params = jax.vmap(one)(a, per)
+        return state._replace(ham_params={**state.ham_params, **params})
+
+
+@adapter_mixin(lambda owner: _PerTemperatureAdapter(owner))
+class PerTemperatureAdaptation(_RungHosts):
+    """Mixin: run ``adapt_mixins`` once per temperature, under one ``vmap`` over the rungs.
+
+    Composed *below* the replica-exchange mixin, so it sees the state after a step and a swap.
+    Every ``adapt_mixin`` must be adapter-only (:func:`parallel_tempering` otherwise composes
+    :class:`PerTemperatureHostLoop`). The hosts become read-only views of their rung's slice.
+    """
+
+    def _init_hooks(self, **kwargs):
+        super()._init_hooks(**kwargs)
+        for k, host in enumerate(self._adapt_hosts):
+            host._rung_view = (self, k)
+
+
+class PerTemperatureHostLoop(_RungHosts):
+    """Mixin: the K-host loop --- each rung's mixin chain run on its own sliced state, the results
+    stacked back. The fallback for a per-temperature mixin that still has a legacy hook (adapters
+    on its hosts run in-chain, one jitted call per rung).
+
+    Composed *below* the replica-exchange mixin, so it sees the state after a step and a swap.
+    """
 
     # --- state <-> per-temperature slices ---
 
@@ -270,13 +443,6 @@ class PerTemperatureAdaptation:
             out.append(host._postprocess_hooks(sub).ham_params)
         return state._replace(
             ham_params={**state.ham_params, **self._stack_params(out)})
-
-    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
-        """Each rung's mixins report too --- a ported mixin's warnings (a learned metric's skipped
-        non-finite steps, a softness never adapted) live in this hook, not in a jitted finalize."""
-        super()._warmup_end_hooks(completed, stopped)
-        for host in self._adapt_hosts:
-            host._warmup_end_hooks(completed, stopped)
 
     def _finalize_hooks(self, state):
         """Let each temperature's mixins freeze whatever they average (e.g. an EMA mass)."""

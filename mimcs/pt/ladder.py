@@ -63,6 +63,9 @@ Two implementation choices worth stating:
 Adaptation runs during warmup only and the gain decays, so diminishing adaptation holds. The
 ladder is carried in the state as a *traced* value (`HamiltonianContext.betas`) precisely so it
 can change without retracing the kernel every step.
+
+The update and the potential reseed it requires are an :class:`~mimcs.samplers.adapters.Adapter`
+(pure JAX: ``rho`` and the count are its state), so they run inside the kernel's compiled program.
 """
 
 from __future__ import annotations
@@ -73,8 +76,8 @@ import numpy as np
 from jax import Array
 
 from .._logging import get_logger
-from ..adaptation._stochastic import rm_gain, DEFAULT_N0, DEFAULT_KAPPA
-from ..samplers.base import Phase
+from ..adaptation._stochastic import DEFAULT_N0, DEFAULT_KAPPA
+from ..samplers.adapters import Adapter, adapter_mixin
 
 log = get_logger(__name__)
 
@@ -114,6 +117,73 @@ def rho_from_betas(betas, t_max: float | None = None) -> Array:
     return jnp.log(gaps / (t_max - 1.0))     # softmax recovers the shares: they already sum to 1
 
 
+class _LadderAdapter(Adapter):
+    """``rho <- rho + gain_n (alpha - alpha*)`` on every adjacent pair's swap acceptance
+    probability, the ladder rewritten from ``rho``, and the potential caches reseeded at it."""
+
+    name = "ladder"
+
+    def __init__(self, owner, *, active, target, n0, kappa, t_max, rho0):
+        self.owner, self.active = owner, active
+        self.target, self.n0, self.kappa, self.t_max, self.rho0 = target, n0, kappa, t_max, rho0
+
+    def init(self, state):
+        a = {"count": jnp.zeros((), jnp.int32)}
+        if self.active:
+            a["rho"] = jnp.asarray(self.rho0, float)
+        return a
+
+    def step(self, a, state, info):
+        if not self.active:
+            return a, state, {}
+        K = a["rho"].shape[0] + 1
+        alpha = state.diagnostics["swap_accept_prob"][:K - 1]
+        count = a["count"] + 1
+        gain = (count + self.n0) ** (-self.kappa)
+        rho = a["rho"] + gain * (alpha - self.target)
+        betas = betas_from_rho(rho, self.t_max)
+        old = state
+        state = state._replace(ham_params={
+            **state.ham_params,
+            BETAS_KEY: jnp.asarray(betas, jnp.result_type(state.ham_params[BETAS_KEY]))})
+        state = self._reseed_at_new_betas(state)
+        state = jax.tree.map(lambda n, o: jnp.asarray(n, jnp.result_type(o)), state, old)
+        return {"count": count, "rho": rho}, state, {}
+
+    def _reseed_at_new_betas(self, state):
+        """Recompute the cached potential values and gradients at the ladder just written.
+
+        **This is not an optimization; without it the ladder adaptation destroys the chain.** The
+        cache holds ``w_k V_k`` and ``w_k grad V_k`` evaluated at the *previous* beta, and the
+        next trajectory's leading half-kick reads the gradient straight back out of it
+        (``cached_gradient=True``), while ``log_prob`` is the acceptance baseline. Move beta and
+        those numbers describe a Hamiltonian nobody is integrating: the step is charged a
+        spurious energy error of order ``delta_beta * V``, every step.
+
+        It is the same invalidation a swap causes, for the same reason, and
+        :meth:`~mimcs.pt.ReplicaExchangeMixin._swap` has always re-seeded after one --- moving a
+        replica to another rung's beta and moving a rung's beta under a replica are the same
+        event seen from two sides.
+
+        What hid it is the *scale* of ``V``. On a 2-d Gaussian ``delta_beta * V`` is ~1e-3 nats
+        and invisible, which is what every ladder test used. On `hmm_gaussian` (T = 500,
+        ``V ~ 1e5``) it is ~300 nats per step: acceptance collapses to zero, Robbins--Monro drives
+        the step size to ~1e-13 within 25 iterations, and NUTS then builds a maximum-depth tree
+        every step without ever U-turning. The ladder drifting afterwards is a *consequence* of
+        that frozen chain, not the cause.
+
+        Costs one vmapped value-and-gradient per warmup iteration, beside the swap's own.
+        """
+        # The context carries the ladder just written; no kinetic cache (the potentials only).
+        ctx = self.owner.context(state, kinetic_cache=False)
+        values, grads = self.owner._reseed_caches(state.coordinate, ctx)
+        return state._replace(
+            log_prob=-sum(values.values()),
+            potential_values=values,
+            potential_grads=grads)
+
+
+@adapter_mixin(lambda owner: owner._make_ladder_adapter())
 class LadderAdaptation:
     """Mixin: adapt the temperature ladder toward a target swap acceptance.
 
@@ -142,66 +212,35 @@ class LadderAdaptation:
         self._swap_target = float(kwargs.get("swap_target_accept", OPTIMAL_SWAP_ACCEPT))
         self._ladder_n0 = float(kwargs.get("ladder_adapt_n0", DEFAULT_N0))
         self._ladder_kappa = float(kwargs.get("ladder_adapt_kappa", DEFAULT_KAPPA))
-        self._ladder_count = 0
         # Endpoints held by default: `beta_min` is a modelling statement (how deep is the barrier),
         # while the spacing is the tuning problem. Freeing them lets `rho` run away -- see above.
         self._ladder_t_max = (None if kwargs.get("adapt_beta_min", False)
                               else float(1.0 / jnp.asarray(self.betas)[-1]))
-        self._rho = (rho_from_betas(self.betas, self._ladder_t_max)
-                     if self._ladder_adapt else None)
+        self._ladder_rho0 = (rho_from_betas(self.betas, self._ladder_t_max)
+                             if self._ladder_adapt else None)
         if self._ladder_adapt:
             log.info("ladder adaptation: %d interior gap(s) toward swap acceptance %.3f "
                      "(Miasojedow-Moulines-Vihola), beta_min %s",
                      self.n_temperatures - 1, self._swap_target,
                      "free" if self._ladder_t_max is None else f"held at {1/self._ladder_t_max:.4g}")
 
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if not self._ladder_adapt or self._phase is not Phase.WARMUP:
-            return state
+    def _make_ladder_adapter(self) -> _LadderAdapter:
+        return _LadderAdapter(self, active=self._ladder_adapt, target=self._swap_target,
+                              n0=self._ladder_n0, kappa=self._ladder_kappa,
+                              t_max=self._ladder_t_max, rho0=self._ladder_rho0)
 
-        alpha = jnp.asarray(state.diagnostics["swap_accept_prob"])[:self.n_temperatures - 1]
-        self._ladder_count += 1
-        gain = rm_gain(self._ladder_count, self._ladder_n0, self._ladder_kappa)
-        self._rho = self._rho + gain * (alpha - self._swap_target)
-        betas = betas_from_rho(self._rho, self._ladder_t_max)
-        self.betas = betas                       # keep the Python-side copy in step, for reporting
-        state = state._replace(ham_params={**state.ham_params, BETAS_KEY: betas})
-        return self._reseed_at_new_betas(state)
+    @property
+    def _ladder_count(self) -> int:
+        a = self.adaptation_state("ladder")
+        return 0 if a is None else int(a["count"])
 
-    def _reseed_at_new_betas(self, state):
-        """Recompute the cached potential values and gradients at the ladder just written.
-
-        **This is not an optimization; without it the ladder adaptation destroys the chain.** The
-        cache holds ``w_k V_k`` and ``w_k grad V_k`` evaluated at the *previous* beta, and the
-        next trajectory's leading half-kick reads the gradient straight back out of it
-        (``cached_gradient=True``), while ``log_prob`` is the acceptance baseline. Move beta and
-        those numbers describe a Hamiltonian nobody is integrating: the step is charged a
-        spurious energy error of order ``delta_beta * V``, every step.
-
-        It is the same invalidation a swap causes, for the same reason, and
-        :meth:`~mimcs.pt.ReplicaExchangeMixin._swap` has always re-seeded after one --- moving a
-        replica to another rung's beta and moving a rung's beta under a replica are the same
-        event seen from two sides.
-
-        What hid it is the *scale* of ``V``. On a 2-d Gaussian ``delta_beta * V`` is ~1e-3 nats
-        and invisible, which is what every ladder test used. On `hmm_gaussian` (T = 500,
-        ``V ~ 1e5``) it is ~300 nats per step: acceptance collapses to zero, Robbins--Monro drives
-        the step size to ~1e-13 within 25 iterations, and NUTS then builds a maximum-depth tree
-        every step without ever U-turning. The ladder drifting afterwards is a *consequence* of
-        that frozen chain, not the cause.
-
-        Costs one vmapped value-and-gradient per warmup iteration, beside the swap's own.
-        """
-        # Carries the ladder just written, and no kinetic cache: this runs **eagerly**, once per
-        # warmup iteration, and reseeds the potentials only. Building the cache here dispatches
-        # the low-rank Woodbury recursion op by op and costs more than the hoist ever saves.
-        ctx = self.context(state, kinetic_cache=False)
-        values, grads = self._reseed(state.coordinate, ctx)
-        return state._replace(
-            log_prob=-sum(values.values()),
-            potential_values=values,
-            potential_grads=grads)
+    @property
+    def _rho(self):
+        """The current log-gaps (``None`` with the ladder held fixed)."""
+        if not self._ladder_adapt:
+            return None
+        a = self.adaptation_state("ladder")
+        return self._ladder_rho0 if a is None else a["rho"]
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)

@@ -10,7 +10,7 @@ a cached ``jax.jit``.
 **A wrong reseed does not raise.** It returns arrays of the right shape and dtype holding numbers
 that look plausible, and the chain quietly integrates the wrong thing --- on ``hmm_gaussian`` a
 stale ladder cache collapsed acceptance to zero and drove the step size to 1e-13 in 25 iterations
-(``mimcs.pt.LadderAdaptation._reseed_at_new_betas``). These tests are the guard, and they check the
+(``mimcs.pt.ladder._LadderAdapter._reseed_at_new_betas``). These tests are the guard, and they check the
 properties that a plausible-looking wrong answer would violate.
 
 Seeds are fixed, so pass/fail is deterministic.

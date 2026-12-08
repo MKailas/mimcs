@@ -19,6 +19,14 @@ from mimcs.adaptation._subspace import _HeldBasisTracker, aux_gamma
 from mimcs.adaptation.lowrank_mass import _LowRankBlock, _Sanger
 from mimcs.adaptation.score_mass import _ScoreBlock
 from mimcs.testing import correlated_gaussian, evaluate, nuts
+from mimcs.pt.adaptation import rung_endpoints, rung_replaced
+
+
+def _moves(pre, state, K, n):
+    """Each rung's own move (its pre-swap end minus its start), ``(K, n)``."""
+    starts, ends = rung_endpoints(np.asarray(pre), np.asarray(state.coordinate),
+                                  state.diagnostics.get("swap_accepted"), K, n)
+    return np.asarray(ends) - np.asarray(starts)
 
 D = 4
 
@@ -298,10 +306,9 @@ def test_a_rung_move_is_its_own_trajectory_with_the_swap_undone():
     pre = np.arange(K * n, dtype=float)
     post = pre + 10.0 * np.repeat(np.arange(1, K + 1), n)          # rung k moved by 10 (k + 1)
     swapped = np.asarray(post).reshape(K, n)[[1, 0, 2]].reshape(-1)  # pair (0, 1) exchanged
-    s._pt_pre = pre
     state = s.state._replace(coordinate=swapped, diagnostics={
         **s.state.diagnostics, "swap_accepted": np.array([True, False, False])})
-    moves = np.asarray(s._rung_moves(state, n))
+    moves = _moves(pre, state, K, n)
     np.testing.assert_allclose(moves, np.repeat([[10.0], [20.0], [30.0]], n, axis=1))
     assert not np.allclose(swapped.reshape(K, n)[0] - pre.reshape(K, n)[0], moves[0])
 
@@ -311,8 +318,9 @@ def test_parallel_tempering_hosts_fit_their_own_rungs_moves():
     ``_preprocess_hooks`` of its own and would raise without it), and after one warmup step its
     running spread mean is exactly ``gain_1`` times that move."""
     s = _pt(correlated_gaussian().model)
+    pre = np.asarray(s.state.coordinate)              # the kernel's input (preprocess draws only)
     s.warmup(1)
-    moves = np.asarray(s._rung_moves(s.state, 2))
+    moves = _moves(pre, s.state, 3, 2)
     for k, host in enumerate(s._adapt_hosts):
         assert host._sm_target == "geometric" and host._sm_track.pre is None
         (block,) = host._sm_blocks.values()
@@ -477,9 +485,10 @@ def test_a_rung_lag_sums_its_own_replicas_pre_swap_moves():
     s = spec.build(seed=0)
     moves, replaced = [], []
     for _ in range(40):
+        pre = np.asarray(s.state.coordinate)
         s.warmup(1)
-        moves.append(np.asarray(s._rung_moves(s.state, 2)))
-        replaced.append(np.asarray(s._rung_replaced(s.state)))
+        moves.append(_moves(pre, s.state, 3, 2))
+        replaced.append(np.asarray(rung_replaced(s.state.diagnostics["swap_accepted"])))
     replaced = np.array(replaced)
     assert replaced.sum() >= 5, "the ladder never swapped: the test would be vacuous"
     differs = 0
@@ -490,7 +499,9 @@ def test_a_rung_lag_sums_its_own_replicas_pre_swap_moves():
         window = list(np.asarray(w["starts"])[16 - int(w["fill"]):])
         assert len(window) == len(expected)
         if expected:     # the window's displacement = the sum of this replica's own moves
-            end = np.asarray(s._rung_endpoints(s.state, 2)[1][k], float)
+            end = np.asarray(rung_endpoints(pre, s.state.coordinate,
+                                            s.state.diagnostics["swap_accepted"], 3, 2)[1][k],
+                             float)
             np.testing.assert_allclose(end - window[0], sum(m[k] for m in expected),
                                        rtol=1e-5, atol=1e-6)
         differs += last >= 24                      # a replacement inside the last-16 window

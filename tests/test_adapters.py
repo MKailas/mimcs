@@ -476,3 +476,21 @@ def test_round_three_samplers_fuse_their_whole_adaptation():
         s.warmup(60)
     assert {"covariance_mass", "softness", "relativistic_mass", "proposal_cov"} <= set().union(
         *({a.name for a in s._adapters()} for s in samplers))
+
+
+def test_a_factory_parallel_tempering_sampler_fuses_its_whole_adaptation():
+    """Point 4: a factory `pt_nuts` sampler's per-rung masses (one vmap over the rungs), its ladder
+    and its step size all run inside the kernel's program; only termination stays on the host,
+    and the bare kernel is never compiled."""
+    from mimcs.factory import default_spec
+    from mimcs.testing import correlated_gaussian
+    spec = default_spec(correlated_gaussian().model)
+    spec.base = "pt_nuts"
+    spec.tempering_params = {"n_temperatures": 3}
+    s = spec.build(seed=0)
+    names = {a.name for a in s._adapters()}
+    assert {"per_temperature", "ladder", "step_size"} <= names
+    assert {a.name for a in s._fused()} == names
+    s.warmup(40)
+    assert s._kernel_jit._cache_size() == 0 and s._program_jit._cache_size() == 1
+    assert all(int(h.adaptation_state("score_mass")["count"]) == 40 for h in s._adapt_hosts)

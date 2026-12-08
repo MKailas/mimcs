@@ -28,7 +28,7 @@ from ..hmc.line_search import LineSearchIntegrator, MarkovianLineSearchIntegrato
 from ..hmc.samplers import make_kinetic
 from ..hmc.state import HamiltonianContext
 from ..hmc.integrators import init_integrator_state
-from .adaptation import PerTemperatureAdaptation
+from .adaptation import PerTemperatureAdaptation, PerTemperatureHostLoop, _is_adapter_only
 from .hmc import IndependentAcceptanceMixin
 from .nuts import PerTemperatureNUTSMixin, PerTemperatureSimpleNUTSMixin
 from .kinetics import build_product_kinetics
@@ -60,6 +60,19 @@ class ReplicaExchangeMixin:
                  np.array2string(np.asarray(self.betas), precision=4),
                  [p.id for p in self._tempered_potentials] or "(none)")
 
+    @property
+    def betas(self) -> Array:
+        """The ladder: the state's (adapted, traced) one once the sampler has a state, before that
+        the one it was built with."""
+        state = self.__dict__.get("state")
+        if state is not None and BETAS_KEY in getattr(state, "ham_params", {}):
+            return state.ham_params[BETAS_KEY]
+        return self._betas_init
+
+    @betas.setter
+    def betas(self, value) -> None:
+        self._betas_init = jnp.asarray(value, float)
+
     def make_draw_components(self, model, **kwargs):
         comps = super().make_draw_components(model, **kwargs)
         K = model.n_temperatures
@@ -77,7 +90,7 @@ class ReplicaExchangeMixin:
     def make_initial_state(self, init_position):
         """Seed the ladder into ``ham_params``, so it is traced rather than closed over."""
         state = super().make_initial_state(init_position)
-        return state._replace(ham_params={**state.ham_params, BETAS_KEY: self.betas})
+        return state._replace(ham_params={**state.ham_params, BETAS_KEY: self._betas_init})
 
     def context(self, state, **kwargs):
         """The usual context, plus the (traced) ladder the tempered potentials scale by."""
@@ -449,8 +462,14 @@ def parallel_tempering(model, init_position=None, *, n_temperatures: int = 4, be
         raise ValueError(f"unknown discrete_scan {discrete_scan!r} "
                          f"(use one of {sorted(DISCRETE_SCANS)})")
     gibbs = (DISCRETE_SCANS[discrete_scan],) if getattr(model, "discrete_dim", 0) else ()
-    Cls = make_sampler_class(*extra_mixins, LadderAdaptation, ReplicaExchangeMixin,
-                             PerTemperatureAdaptation,
+    # The per-temperature mixins run under one vmap over the rungs when each adapts through
+    # adapters only (every in-tree one does); a mixin with a legacy hook gets the K-host loop.
+    legacy = [m.__name__ for m in adapt_mixins if not _is_adapter_only(m)]
+    if legacy:
+        log.info("parallel tempering: per-temperature mixin(s) %s still use legacy hooks; the "
+                 "rungs adapt in a per-host loop instead of one vmap", legacy)
+    rungs = PerTemperatureHostLoop if legacy else PerTemperatureAdaptation
+    Cls = make_sampler_class(*extra_mixins, LadderAdaptation, ReplicaExchangeMixin, rungs,
                              *gibbs, *independent, ProductSpaceMixin, base,
                              name=f"ParallelTempering{base.__name__}")
     # A *randomized* integrator needs a host that hands it per-step coins. Refused rather than

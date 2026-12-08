@@ -26,7 +26,7 @@ from .tempering import (
     geometric_ladder, ProductModel, TemperedProductPotential, build_tempered_potentials)
 from .kinetics import ProductKinetic, build_product_kinetics
 from .product import ProductSpaceMixin
-from .adaptation import PerTemperatureAdaptation
+from .adaptation import PerTemperatureAdaptation, PerTemperatureHostLoop
 from .hmc import IndependentAcceptanceMixin
 from .nuts import PerTemperatureNUTSMixin, PerTemperatureSimpleNUTSMixin
 from .ladder import LadderAdaptation, betas_from_rho, rho_from_betas
@@ -40,7 +40,8 @@ __all__ = [
     "geometric_ladder", "ProductModel", "TemperedProductPotential",
     "build_tempered_potentials",
     "ProductKinetic", "build_product_kinetics",
-    "ProductSpaceMixin", "PerTemperatureAdaptation", "IndependentAcceptanceMixin",
+    "ProductSpaceMixin", "PerTemperatureAdaptation", "PerTemperatureHostLoop",
+    "IndependentAcceptanceMixin",
     "PerTemperatureNUTSMixin", "PerTemperatureSimpleNUTSMixin",
     "swap_step", "swap_log_ratios", "apply_swaps",
     "product_leapfrog", "product_line_search", "product_error_thresholds",
