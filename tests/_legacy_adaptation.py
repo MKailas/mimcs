@@ -1,7 +1,8 @@
 """The legacy (host-side NumPy) adaptation mixins, frozen as the replay oracle's reference.
 
-Verbatim copies of the classes as they stood at dev ``1a59beb`` (round 1) and ``03dd8d7`` (round 2:
-low-rank, shaped metric, unit vector), before GPU-plan Stage 2 point 3 ported them to :class:`~mimcs.samplers.adapters.Adapter` s (``tests/_replay.py``). Only the imports
+Verbatim copies of the classes as they stood at dev ``1a59beb`` (round 1), ``03dd8d7`` (round 2:
+low-rank, shaped metric, unit vector) and ``cee7354`` (round 3: covariance mass, relativistic mass,
+Hessian softness, centering, the RWMH proposal covariance), before GPU-plan Stage 2 point 3 ported them to :class:`~mimcs.samplers.adapters.Adapter` s (``tests/_replay.py``). Only the imports
 are new: those below, and two relative imports inside methods made absolute. Do not edit the class bodies: their value is that they are the old code. The
 building blocks they call (``_ScoreBlock``, ``_PerUnitClip``, ``_make_kl_step``, ``SpreadTracker``,
 ...) stay in the library, where the still-legacy shaped metric and low-rank mass use them.
@@ -31,6 +32,9 @@ from mimcs.adaptation.lowrank_mass import _LowRankBlock
 from mimcs.adaptation._subspace import make_tracker, tracker_kwargs
 from mimcs.adaptation.unit_vector import _geodesic_step, _householder_for
 from mimcs.model import SphereChart, UnitVectorParameter
+# round 3 (dev cee7354)
+from mimcs.adaptation._cholesky import chol_update
+from mimcs.adaptation._ema import LogEMA
 
 log = get_logger("tests.legacy_adaptation")
 
@@ -1155,3 +1159,433 @@ class UnitVectorCenteringAdaptation:
                 hyper = self.state.chart_hyperparams[i]
                 return p.pole(hyper), p.plane_offset(hyper)
         raise KeyError(f"no adaptive unit-vector parameter named {name!r}")
+
+
+# ======== round 3 (dev cee7354): covariance mass, relativistic mass, softness, centering,
+# ======== the RWMH proposal covariance
+
+
+# --- mimcs/adaptation/mass.py @ cee7354 -----------------------------------
+
+@jax.jit
+def _dense_update(chol, delta, gain):
+    """Rank-one update of ``L`` for ``Cov <- (1 - gain) Cov + gain * delta delta^T``."""
+    w = jnp.sqrt(gain / (1.0 - gain)) * delta
+    return jnp.sqrt(1.0 - gain) * chol_update(chol, w)
+
+
+class MassMatrixAdaptation:
+    """Mixin: adapt ``state.ham_params[kinetic.id]`` to the target covariance."""
+
+    def _init_hooks(self, **kwargs):
+        self._mass_min_samples = int(kwargs.get("mass_min_samples", 50))
+        self._mass_n0 = float(kwargs.get("mass_adapt_n0", DEFAULT_N0))
+        self._mass_kappa = float(kwargs.get("mass_adapt_kappa", DEFAULT_KAPPA))
+        self._mm_ema, self._mm_ema_warmup = ema_options(kwargs)   # both off by default
+        self._mm_count = 0
+        self._mm_mean = None    # {kinetic.id: running mean vector over its block}
+        self._mm_stat = None    # {kinetic.id: variance vector or Cholesky factor}
+        self._mm_ema_avg = {}     # {kinetic.id: LogEMA} of the written mass (mass_ema only)
+        super()._init_hooks(**kwargs)
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+
+        # Adapt every quadratic (diagonal/dense) kinetic block over its own coordinate slice.
+        adapted = [k for k in self.kinetics if k.mass_mode in ("diagonal", "dense")]
+        if not adapted:
+            return state
+
+        x = state.coordinate
+        if self._mm_mean is None:
+            dim = x.shape[0]
+            log.debug("covariance mass adaptation started on block(s) %s; the mass is written "
+                      "from iteration %d on", [f"{k.id}[{k.mass_mode}]" for k in adapted],
+                      self._mass_min_samples + 1)
+            self._mm_mean = {k.id: jnp.zeros((k._size(dim),)) for k in adapted}
+            # Each statistic starts at the kinetic's identity mass (var = 1 / L = I), which
+            # the decreasing gain washes out -- and keeps a dense factor non-singular.
+            self._mm_stat = {k.id: k.initial_mass_params(dim) for k in adapted}
+
+        self._mm_count += 1
+        gain = rm_gain(self._mm_count, self._mass_n0, self._mass_kappa)
+        for k in adapted:
+            delta = k._gather(x) - self._mm_mean[k.id]
+            self._mm_mean[k.id] = self._mm_mean[k.id] + gain * delta
+            if k.mass_mode == "dense":
+                self._mm_stat[k.id] = _dense_update(self._mm_stat[k.id], delta, gain)
+            else:  # "diagonal"
+                stat = self._mm_stat[k.id]
+                self._mm_stat[k.id] = stat + gain * (delta ** 2 - stat)
+
+        if self._mm_count > self._mass_min_samples:
+            if self._mm_ema:                        # fold each written iterate into its EMA
+                for k in adapted:
+                    self._mm_ema_avg.setdefault(k.id, LogEMA(k.mass_mode)).update(
+                        self._mm_stat[k.id], gain)
+            # warmup uses the raw statistic, unless mass_ema_warmup: then the EMA drives it.
+            written = ({k.id: jnp.asarray(self._mm_ema_avg[k.id].value()) for k in adapted}
+                       if self._mm_ema_warmup else {k.id: self._mm_stat[k.id] for k in adapted})
+            state = state._replace(ham_params={**state.ham_params, **written})
+        return state
+
+    def _finalize_hooks(self, state):
+        """Freeze the EMA of the mass for sampling, under ``mass_ema`` (see :mod:`._ema`)."""
+        state = super()._finalize_hooks(state)
+        if self._mm_ema and self._mm_ema_avg:
+            avg = {kid: jnp.asarray(p.value()) for kid, p in self._mm_ema_avg.items()
+                   if p.value() is not None}
+            state = state._replace(ham_params={**state.ham_params, **avg})
+            log.debug("froze the EMA mass of block(s) %s after %d update(s)",
+                      sorted(avg), self._mm_count)
+        return state
+
+
+
+# --- mimcs/adaptation/relativistic_mass.py @ cee7354 -----------------------------------
+
+class RelativisticMassAdaptation:
+    """Mixin: SGD-adapt the relativistic per-particle mass to the score covariance.
+
+    **[experimental]** --- see the module docstring."""
+
+    def _init_hooks(self, **kwargs):
+        self._rm_n0 = float(kwargs.get("rel_mass_n0", DEFAULT_N0))
+        self._rm_kappa = float(kwargs.get("rel_mass_kappa", DEFAULT_KAPPA))
+        self._rm_clip_frac = float(kwargs.get("rel_mass_clip_frac", 0.1))
+        self._rm_ema_on, self._rm_ema_warmup = ema_options(kwargs)   # both off by default
+        self._rm_ema = LogEMA("diagonal") if self._rm_ema_on else None   # per-particle vector
+        self._rm_count = 0
+        self._rm_log_mass = None        # theta = log m (per particle)
+        self._rm_log_clip = None
+        super()._init_hooks(**kwargs)
+
+    def _rel_kinetic(self):
+        """The relativistic kinetic block this mixin adapts."""
+        for k in self.kinetics:
+            if hasattr(k, "particle_grad_sq"):
+                return k
+        raise ValueError("RelativisticMassAdaptation requires a relativistic kinetic")
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+        kinetic = self._rel_kinetic()
+        nu = kinetic.particle_dim
+        score = kinetic._gather(total_score(self, state))
+        s = np.asarray(kinetic.particle_grad_sq(score), float)      # |g_i|^2 per particle
+
+        if self._rm_log_mass is None:
+            self._rm_log_mass = np.log(np.asarray(state.ham_params[kinetic.id], float))
+            self._rm_log_clip = math.log(s.shape[0])            # clip threshold init: log d
+
+        self._rm_count += 1
+        m = np.exp(self._rm_log_mass)
+        grad = 0.5 * (nu - s / m)                                   # dL/dtheta per particle
+        gnorm = float(np.sqrt(np.sum(grad ** 2)))
+
+        thr = math.exp(self._rm_log_clip)
+        scale = min(1.0, thr / (gnorm + 1e-12))
+        exceeded = 1.0 if gnorm > thr else 0.0
+        self._rm_log_clip += (rm_gain(self._rm_count, self._rm_n0, self._rm_kappa)
+                              * (exceeded - self._rm_clip_frac))
+
+        lr = rm_gain(self._rm_count, self._rm_n0, self._rm_kappa)
+        self._rm_log_mass -= lr * scale * grad
+
+        m = np.exp(self._rm_log_mass)
+        if self._rm_ema is not None:        # fold the raw iterate into the EMA
+            self._rm_ema.update(m, lr)
+            if self._rm_ema_warmup:
+                m = self._rm_ema.value()    # the EMA drives warmup
+        return state._replace(ham_params={**state.ham_params, kinetic.id: jnp.asarray(m)})
+
+    def _finalize_hooks(self, state):
+        """Freeze the EMA of the mass for sampling, under ``mass_ema`` (see :mod:`._ema`)."""
+        state = super()._finalize_hooks(state)
+        if self._rm_ema is not None and self._rm_ema.value() is not None:
+            kinetic = self._rel_kinetic()
+            state = state._replace(ham_params={
+                **state.ham_params, kinetic.id: jnp.asarray(self._rm_ema.value())})
+            log.debug("froze the EMA relativistic mass of block %r after %d update(s)",
+                      kinetic.id, self._rm_count)
+        return state
+
+
+
+# --- mimcs/adaptation/softness.py @ cee7354 -----------------------------------
+
+class HessianSoftnessAdaptation:
+    """Mixin: adapt each Hessian-metric block's softness ``1/b`` during warmup."""
+
+    def _init_hooks(self, **kwargs):
+        self._softness_kappa = float(kwargs.get("softness_adapt_kappa", DEFAULT_KAPPA))
+        self._softness_n0 = float(kwargs.get("softness_adapt_n0", DEFAULT_N0))
+        self._softness_count = 0
+        self._softness_log_q: dict = {}         # running log-quantile per block id
+        super()._init_hooks(**kwargs)
+
+    def _softness_blocks(self):
+        return [k for k in self.kinetics if getattr(k, "adapts_softness", False)]
+
+    @staticmethod
+    def _spectrum_fn(block):
+        """The block's jitted spectrum, cached **on the kinetic**: under parallel tempering K
+        adaptation hosts share one inner kinetic, and a per-host cache would compile it K times."""
+        fn = getattr(block, "_softness_spectrum_jit", None)
+        if fn is None:
+            fn = jax.jit(lambda q, ctx: block.spectrum(q, ctx))
+            block._softness_spectrum_jit = fn
+        return fn
+
+    def _softness_where(self) -> str:
+        """`` at rung k`` on a parallel-tempering adaptation host, empty otherwise."""
+        rung = getattr(self, "_rung", None)
+        return "" if rung is None else f" at rung {rung}"
+
+    def softness(self, block_id: str):
+        """The block's current ``1/b`` --- a float, or one value per rung on a parallel-tempering
+        sampler (whose block parameters carry a leading temperature axis)."""
+        v = np.exp(np.asarray(self.state.ham_params[block_id]["log_softness"]))
+        return float(v) if v.ndim == 0 else v
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+        blocks = self._softness_blocks()
+        if not blocks:
+            return state
+        self._softness_count += 1
+        gain = rm_gain(self._softness_count, self._softness_n0, self._softness_kappa)
+        # The context the kernel integrated with --- charts, labels and all --- but no kinetic cache
+        # (the spectrum reads the potentials only).
+        ctx = self.context(state, kinetic_cache=False)
+        new_ham = dict(state.ham_params)
+        for k in blocks:
+            metric = k.metric
+            lam = np.asarray(self._spectrum_fn(k)(state.coordinate, ctx), dtype=float)
+            pos = lam[np.isfinite(lam) & (lam > 0)]
+            if pos.size == 0:
+                continue
+            target = 1.0 - metric.softness_quantile
+            log_q = self._softness_log_q.get(k.id)
+            if log_q is None:
+                log_q = math.log(float(np.quantile(pos, metric.softness_quantile)))
+                log.debug("softness adaptation started on block %r%s: first spectrum %s, 1/b "
+                          "starts at %.4g", k.id, self._softness_where(),
+                          np.array2string(lam, precision=3),
+                          math.exp(log_q) / metric.softness_ratio)
+            else:
+                log_q += gain * (float(np.mean(pos > math.exp(log_q))) - target)
+            self._softness_log_q[k.id] = log_q
+            params = dict(new_ham[k.id])
+            params["log_softness"] = jnp.asarray(log_q - math.log(metric.softness_ratio), float)
+            new_ham[k.id] = params
+        return state._replace(ham_params=new_ham)
+
+    def _finalize_hooks(self, state):
+        state = super()._finalize_hooks(state)
+        for k in self._softness_blocks():
+            if k.id in self._softness_log_q:
+                log.info("Hessian metric %r%s: softness 1/b frozen at %.4g after %d warmup "
+                         "update(s)", k.id, self._softness_where(),
+                         float(np.exp(np.asarray(state.ham_params[k.id]["log_softness"]))),
+                         self._softness_count)
+            else:
+                log.warning("Hessian metric %r%s: no warmup draw had a positive curvature in "
+                            "this block, so its softness 1/b was never adapted and stays at its "
+                            "initial value", k.id, self._softness_where())
+        return state
+
+
+
+# --- mimcs/adaptation/centering.py @ cee7354 -----------------------------------
+
+# median(|z - median|) = MAD_INV_STD^{-1} * sigma for a Gaussian (Phi^{-1}(0.75) = 0.6744898),
+# so sigma = MAD * 1.4826022 recovers the standard deviation from the MAD.
+MAD_TO_STD = 1.0 / 0.6744897501960817
+
+
+class _CenteringBase:
+    """Shared machinery: locate the centered parameters, run the estimator, rechart.
+
+    Subclasses supply the location/scale estimator via ``_center_init`` (allocate state from the
+    first link value ``z``), ``_center_update`` (fold ``z`` in with the current gain) and
+    ``_center_location_scale`` (return the ``(mu, sigma)`` vectors to standardize with).
+    """
+
+    #: which location/scale estimator the subclass uses, for the log message.
+    _estimator_name = "location/scale"
+
+    def _init_hooks(self, **kwargs):
+        self._center_min_samples = int(kwargs.get("center_min_samples", 50))
+        self._center_n0 = float(kwargs.get("center_adapt_n0", DEFAULT_N0))
+        self._center_kappa = float(kwargs.get("center_adapt_kappa", DEFAULT_KAPPA))
+        self._center_floor = float(kwargs.get("center_floor", 1e-8))
+        # (param index, coordinate slice) for each centered parameter, and the identity
+        # standardization (mu, sigma) = (0, 1) used to read off the link value z.
+        offs = self.model._coord_offsets
+        self._center_params = [
+            (i, int(offs[i]), int(offs[i + 1]))
+            for i, p in enumerate(self.model.parameters)
+            if getattr(p, "centered", False)]
+        self._identity_hyperparams = self.model.init_chart_hyperparams()
+        self._center_count = 0
+        self._center_ready = False
+        super()._init_hooks(**kwargs)
+        if self._center_params:
+            log.debug("centering adaptation (%s): standardizing %d parameter(s) %s from "
+                      "iteration %d on", self._estimator_name, len(self._center_params),
+                      [self.model.parameters[i].name for i, _, _ in self._center_params],
+                      self._center_min_samples + 1)
+        else:
+            log.debug("centering adaptation (%s): inert --- the model declares no "
+                      "centered=True parameter", self._estimator_name)
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP or not self._center_params:
+            return state
+
+        # The link value z = link(x): the coordinate under identity standardization.
+        z = self.model.sample_to_coordinate(
+            state.sample, self._identity_hyperparams, state.chart_indices)
+        if not self._center_ready:
+            self._center_init(z)
+            self._center_ready = True
+
+        self._center_count += 1
+        gain = rm_gain(self._center_count, self._center_n0, self._center_kappa)
+        self._center_update(z, gain)
+
+        if self._center_count <= self._center_min_samples:
+            return state
+
+        mu, sigma = self._center_location_scale()
+        new_hyperparams = list(state.chart_hyperparams)
+        # Rebuild from the live coordinate and touch only the centered slices. Starting from
+        # ``z`` instead would be equivalent for a fixed chart, but ``z`` is computed under the
+        # *initial* hyperparameters, so for any other adaptive chart (a unit vector's pole, say)
+        # it is a stale coordinate --- writing it back would silently move the chain.
+        new_coordinate = state.coordinate
+        for i, lo, hi in self._center_params:
+            mu_i, sigma_i = mu[lo:hi], sigma[lo:hi]
+            new_hyperparams[i] = (mu_i, sigma_i)
+            new_coordinate = new_coordinate.at[lo:hi].set((z[lo:hi] - mu_i) / sigma_i)
+        return self._recharted_state(state, tuple(new_hyperparams), new_coordinate)
+
+    def _recharted_state(self, state, new_hyperparams, new_coordinate):
+        """Refresh the cached densities at the new chart (keeps the sample fixed)."""
+        return self.state_at_coordinate(
+            state, new_coordinate, sample=state.sample, hyperparams=new_hyperparams)
+
+
+class CenteringAdaptation(_CenteringBase):
+    """Mixin: adapt centered charts to the sample **mean / standard deviation**."""
+
+    _estimator_name = "mean/sd"
+
+    def _center_init(self, z):
+        self._center_mean = jnp.zeros_like(z)
+        self._center_var = jnp.ones_like(z)
+
+    def _center_update(self, z, gain):
+        delta = z - self._center_mean
+        self._center_mean = self._center_mean + gain * delta
+        self._center_var = self._center_var + gain * (delta ** 2 - self._center_var)
+
+    def _center_location_scale(self):
+        return self._center_mean, jnp.sqrt(self._center_var + self._center_floor)
+
+
+class RobustCenteringAdaptation(_CenteringBase):
+    """Mixin: adapt centered charts to the **median** and **MAD** (heavy-tail robust).
+
+    Empirical mean/variance are sensitive to how far into the tails the chain reaches --- a
+    single deep excursion inflates the variance for a long time --- so on heavy-tailed targets
+    ``CenteringAdaptation`` standardizes to a scale that drifts with the sampled extremes. This
+    estimator instead tracks two order statistics of each 1-D marginal by Robbins--Monro
+    stochastic-quantile updates, both robust to the tails:
+
+    * **location** --- the median ``m``. A quantile step ``m <- m + gain * s * (1[z > m] - 1/2)``
+      converges to ``median(z)`` (its expected drift is ``P(z > m) - 1/2``, zero at the median).
+      The step is scaled by the current MAD ``s`` so convergence is scale-invariant --- otherwise
+      a large-magnitude coordinate's median crawls, since (unlike a log-scale) the location step
+      is in absolute units.
+    * **scale** --- the MAD ``s = median(|z - m|)``, adapted on the **log scale** (as the
+      gradient-clip threshold is): ``log s <- log s + gain * (1[|z - m| > s] - 1/2)``, whose
+      fixed point is ``P(|z - m| > s) = 1/2``. The log scale keeps ``s`` strictly positive, so
+      --- unlike adapting the 25th/75th percentiles and taking their difference --- the scale can
+      never overshoot to zero-or-negative (e.g. when the sampler barely moves); a floor guards
+      the residual collapse toward zero.
+
+    ``sigma = MAD * 1.4826`` rescales the MAD to a standard deviation (matching the Gaussian, so
+    a Gaussian target is standardized identically to :class:`CenteringAdaptation` in the mean);
+    ``mu = m``. This trades some efficiency on light-tailed targets (the MAD is a noisier scale
+    estimate there) for insensitivity to heavy tails.
+    """
+
+    _estimator_name = "median/MAD"
+
+    def _center_init(self, z):
+        self._rc_median = jnp.zeros_like(z)
+        self._rc_log_mad = jnp.zeros_like(z)          # log MAD; s = 1 at start
+
+    def _center_update(self, z, gain):
+        m = self._rc_median
+        s = jnp.exp(self._rc_log_mad)
+        above = (z > m).astype(z.dtype)               # 1[z > m]
+        self._rc_median = m + gain * s * (above - 0.5)                       # median step (scaled)
+        exceeds = (jnp.abs(z - m) > s).astype(z.dtype)                       # 1[|z - m| > s]
+        self._rc_log_mad = self._rc_log_mad + gain * (exceeds - 0.5)         # log-MAD step
+
+    def _center_location_scale(self):
+        sigma = MAD_TO_STD * jnp.exp(self._rc_log_mad)
+        return self._rc_median, jnp.maximum(sigma, self._center_floor)
+
+
+
+# --- mimcs/adaptation/covariance.py @ cee7354 -----------------------------------
+
+class DiagonalCovarianceAdaptation:
+    """Mixin: adapt ``state.proposal_scale`` from the running diagonal covariance."""
+
+    def _init_hooks(self, **kwargs):
+        self._cov_floor = float(kwargs.get("cov_floor", 1e-8))
+        self._cov_min_samples = int(kwargs.get("cov_min_samples", 10))
+        self._cov_n0 = float(kwargs.get("cov_adapt_n0", DEFAULT_N0))
+        self._cov_kappa = float(kwargs.get("cov_adapt_kappa", DEFAULT_KAPPA))
+        self._cov_count = 0
+        self._cov_mean = None   # initialized lazily once the dimension is known
+        self._cov_var = None
+        super()._init_hooks(**kwargs)
+
+    def _postprocess_hooks(self, state):
+        state = super()._postprocess_hooks(state)
+        if self._phase is not Phase.WARMUP:
+            return state
+
+        x = state.coordinate
+        if self._cov_mean is None:
+            log.debug("diagonal covariance adaptation started over %d coordinate(s); the "
+                      "proposal scale is written from iteration %d on", x.shape[0],
+                      self._cov_min_samples + 1)
+            self._cov_mean = jnp.zeros_like(x)
+            self._cov_var = jnp.zeros_like(x)
+
+        # Stochastic-approximation running mean / variance (decreasing gain).
+        self._cov_count += 1
+        gain = rm_gain(self._cov_count, self._cov_n0, self._cov_kappa)
+        delta = x - self._cov_mean
+        self._cov_mean = self._cov_mean + gain * delta
+        self._cov_var = self._cov_var + gain * (delta * delta - self._cov_var)
+
+        if self._cov_count > self._cov_min_samples:
+            scale = jnp.sqrt(self._cov_var + self._cov_floor)
+            state = state._replace(proposal_scale=scale)
+        return state
+
