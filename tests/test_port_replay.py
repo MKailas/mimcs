@@ -526,7 +526,9 @@ def test_float32_adaptation_tracks_the_float64_reference(case, x64):
 def test_jax_trackers_reproduce_the_numpy_trackers(kind, aux, x64):
     """The JAX trackers (`_subspace.JaxTracker`) against the NumPy ones the legacy mixins use, on
     one correlated stream (400 steps; held basis: block 20, so the init QR and many block ends
-    fall inside). Control: a perturbed clip fraction must differ."""
+    fall inside). The directions ``W`` are compared with each column's sign fixed: on a GPU the
+    eigensolver (cuSOLVER) returns some columns with the opposite sign to LAPACK's, with the
+    eigenvalues and the mass unchanged. Control: a perturbed clip fraction must differ."""
     from mimcs.adaptation._stochastic import rm_gain
     from mimcs.adaptation._subspace import JaxTracker, make_tracker
     rng = np.random.default_rng(0)
@@ -548,7 +550,8 @@ def test_jax_trackers_reproduce_the_numpy_trackers(kind, aux, x64):
             ref.step(x, lr, t, u if aux else None)
             s = step(s, x, lr, t, u if aux else None)
             # copies: the NumPy trackers update their arrays in place (`self.lam += ...`)
-            p = {"lam": (s["lam"], np.array(ref.lam)), "W": (s["W"], np.array(ref.W)),
+            p = {"lam": (s["lam"], np.array(ref.lam)),
+                 "W": (_sign_fixed(s["W"]), _sign_fixed(np.array(ref.W))),
                  "gamma": (jt.gamma(s), np.array(ref.gamma()))}
             if aux:
                 p["lam_aux"] = (s["lam_aux"], np.array(ref.lam_aux))
@@ -750,6 +753,31 @@ def _shape_matrix(shape):
 
 def _flat(tree):
     return np.concatenate([np.ravel(np.asarray(x, np.float64)) for x in jax.tree.leaves(tree)])
+
+
+def _sign_fixed(W):
+    """Eigenvector columns (the last axis; the second-to-last runs over the coordinates) with each
+    column's largest-magnitude entry made positive. An eigensolver may return any column with
+    either sign --- cuSOLVER's and LAPACK's differ --- while ``V V^T`` (the mass) does not care."""
+    W = np.asarray(W, np.float64)
+    if W.ndim < 2 or W.size == 0:
+        return W
+    idx = np.argmax(np.abs(W), axis=-2)[..., None, :]
+    return W * np.sign(np.take_along_axis(W, idx, axis=-2))
+
+
+def _sign_fixed_params(ham_params):
+    """``ham_params`` with the eigenvector-built leaves sign-fixed: a low-rank block's ``(D, V)``
+    and a shaped metric's ``shape = (W, gamma)``."""
+    out = {}
+    for kid, v in ham_params.items():
+        if isinstance(v, (tuple, list)) and len(v) == 2 and np.ndim(v[1]) >= 2:
+            v = type(v)((v[0], _sign_fixed(v[1])))
+        elif isinstance(v, dict) and isinstance(v.get("shape"), (tuple, list)):
+            W, g = v["shape"]
+            v = {**v, "shape": type(v["shape"])((_sign_fixed(W), g))}
+        out[kid] = v
+    return out
 
 
 def _shaped_extract(s, st):
@@ -1328,12 +1356,13 @@ def _pt_cases():
 
 
 def _pt_extract(s, st):
-    return {"params": _flat(st.ham_params), "log_prob": np.ravel(st.log_prob),
+    # eigenvector-built leaves sign-fixed: GPU and CPU eigensolvers pick column signs differently
+    return {"params": _flat(_sign_fixed_params(st.ham_params)), "log_prob": np.ravel(st.log_prob),
             "grads": _flat(st.potential_grads), "step": np.ravel(st.step_size)}
 
 
 def _pt_pairs(stream, out):
-    return [{"params": (_flat(st.ham_params), o["params"]),
+    return [{"params": (_flat(_sign_fixed_params(st.ham_params)), o["params"]),
              "log_prob": (np.ravel(st.log_prob), o["log_prob"]),
              "grads": (_flat(st.potential_grads), o["grads"]),
              "step": (np.ravel(st.step_size), o["step"])}
@@ -1385,7 +1414,14 @@ def test_the_rung_vmap_is_the_per_rung_loop_bit_for_bit(prec, x64):
     """The vmapped per-rung adapter against the same adapters run one rung at a time (the host
     loop's arithmetic), on the golden's `pt_blocks` stream (a dense, a low-rank, a learned-metric
     and a Hessian-softness block): bitwise equal at x64 and at float32 alike --- the vmap changes
-    nothing, so any float32 drift against the float64 reference is the adapters' own (TODO 37)."""
+    nothing, so any float32 drift against the float64 reference is the adapters' own (TODO 37).
+
+    **On the CPU backend only.** On a GPU, batched linear algebra is not the unbatched kernels run
+    K times (and the eigensolver picks its own column signs), so the claim there is the replay's
+    instead: the vmapped port against the frozen K-host loop to <= 1e-10 at x64, sign-fixed
+    (`test_pt_port_replays_the_host_loop_and_the_legacy_ladder`)."""
+    if jax.default_backend() != "cpu":
+        pytest.skip("bitwise equality of batched and unbatched linear algebra holds on CPU only")
     from _replay import to_f32
     from mimcs.samplers.adapters import StepInfo
     build = _pt_cases()["pt_blocks"]
