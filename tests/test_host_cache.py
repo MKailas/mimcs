@@ -193,3 +193,41 @@ def test_compile_covers_a_kernel_whose_first_transition_changes_the_state_signat
     s.warmup(10)
     s.sample(10)
     assert s._kernel_jit._cache_size() == n
+
+
+def test_a_fused_warmup_iteration_reads_the_host_in_one_wait(monkeypatch):
+    """With the adapters fused, the hooks above them (termination) and the record read the
+    *adapted* state, whose buffers the program returns separately from the raw ones. The one
+    prefetch must therefore be of the adapted state's reads: then each warmup iteration copies to
+    the host in exactly one batch, and nothing blocks on a copy of its own afterwards. (Prefetching
+    the raw state instead cost three waits an iteration: the wasted raw batch, termination's sample
+    on its own, and the record's diagnostics, step size and adapter records as a second batch.)"""
+    import mimcs._host as H
+    from mimcs.factory import default_spec
+    from mimcs.testing import correlated_gaussian
+    spec = default_spec(correlated_gaussian().model)        # classifier termination on top
+    s = spec.build(seed=0)
+    assert s._fused() and spec.terminate == "classifier"
+    s.warmup(3)                                             # compile outside the count
+    counts = {"batches": 0, "lone": 0}
+    inside = [False]
+    owned, prefetch = H._owned, H.HostCache.prefetch
+
+    def counting_owned(x):
+        if not inside[0]:
+            counts["lone"] += 1
+        return owned(x)
+
+    def counting_prefetch(self, arrays):
+        before = len(self._copies)
+        inside[0] = True
+        try:
+            prefetch(self, arrays)
+        finally:
+            inside[0] = False
+        counts["batches"] += len(self._copies) > before
+
+    monkeypatch.setattr(H, "_owned", counting_owned)
+    monkeypatch.setattr(H.HostCache, "prefetch", counting_prefetch)
+    s.warmup(20)
+    assert counts == {"batches": 20, "lone": 0}, counts
