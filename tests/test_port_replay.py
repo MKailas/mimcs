@@ -767,12 +767,15 @@ def _sign_fixed(W):
 
 
 def _sign_fixed_params(ham_params):
-    """``ham_params`` with the eigenvector-built leaves sign-fixed: a low-rank block's ``(D, V)``
-    and a shaped metric's ``shape = (W, gamma)``."""
+    """``ham_params`` with the eigenvector-built leaves made sign-free: a low-rank block's
+    ``(D, V)`` as the mass it builds, ``(D, V^T V)`` --- ``V`` is ``(rank, size)``, basis vectors
+    in its *rows*, so the column fix below would normalise along the rank axis --- and a shaped
+    metric's ``shape = (W, gamma)``, whose ``W`` holds them in its columns."""
     out = {}
     for kid, v in ham_params.items():
         if isinstance(v, (tuple, list)) and len(v) == 2 and np.ndim(v[1]) >= 2:
-            v = type(v)((v[0], _sign_fixed(v[1])))
+            V = np.asarray(v[1], np.float64)
+            v = type(v)((v[0], np.einsum("...ri,...rj->...ij", V, V)))
         elif isinstance(v, dict) and isinstance(v.get("shape"), (tuple, list)):
             W, g = v["shape"]
             v = {**v, "shape": type(v["shape"])((_sign_fixed(W), g))}
@@ -1356,7 +1359,7 @@ def _pt_cases():
 
 
 def _pt_extract(s, st):
-    # eigenvector-built leaves sign-fixed: GPU and CPU eigensolvers pick column signs differently
+    # eigenvector-built leaves sign-free: GPU and CPU eigensolvers pick vector signs differently
     return {"params": _flat(_sign_fixed_params(st.ham_params)), "log_prob": np.ravel(st.log_prob),
             "grads": _flat(st.potential_grads), "step": np.ravel(st.step_size)}
 
@@ -1367,6 +1370,32 @@ def _pt_pairs(stream, out):
              "grads": (_flat(st.potential_grads), o["grads"]),
              "step": (np.ravel(st.step_size), o["step"])}
             for (st, _), o in zip(out, stream.out)]
+
+
+def _pt_params_breakdown(stream, out, tol=1e-10) -> str:
+    """Where a ``params`` mismatch sits: per ``ham_params`` leaf, the worst normwise rel over the
+    run, and the first iteration past ``tol`` with each rung's rel and both values there (the
+    reference is split back into leaves along the port's own tree)."""
+    worst_of, first = {}, {}
+    for i, ((st, _), o) in enumerate(zip(out, stream.out)):
+        leaves, _ = jax.tree_util.tree_flatten_with_path(_sign_fixed_params(st.ham_params))
+        ref, at = np.asarray(o["params"], np.float64), 0
+        for path, x in leaves:
+            name = jax.tree_util.keystr(path)
+            x = np.asarray(x, np.float64)
+            y = ref[at:at + x.size].reshape(x.shape)
+            at += x.size
+            r = rel(x, y)
+            worst_of[name] = max(worst_of.get(name, 0.0), r)
+            if r > tol and name not in first:
+                rungs = [rel(x[k], y[k]) for k in range(x.shape[0])] if x.ndim else []
+                first[name] = (i, rungs, x, y)
+    lines = [f"{n}: worst {w:.3g}" for n, w in worst_of.items() if w > tol]
+    for n, (i, rungs, x, y) in first.items():
+        lines.append(f"{n}: first past tol at iteration {i}, per-rung rel "
+                     f"{[f'{r:.3g}' for r in rungs]}\n  port {np.array2string(x, precision=5)}"
+                     f"\n  ref  {np.array2string(y, precision=5)}")
+    return "\n".join(lines)
 
 
 def _pt_stream(case, n=150):
@@ -1388,8 +1417,9 @@ def test_pt_port_replays_the_host_loop_and_the_legacy_ladder(case, x64):
     """The per-rung vmap and the ladder adapter, open loop over the frozen PT machinery's stream:
     every rung's mass parameters (all blocks), the ladder, the reseeded caches and the step size."""
     stream, chain = _pt_stream(case)
-    got = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
-    assert max(got.values()) <= 1e-10, got
+    out = _replay_chain(chain, stream)
+    got = worst(_pt_pairs(stream, out))
+    assert max(got.values()) <= 1e-10, f"{got}\n{_pt_params_breakdown(stream, out)}"
     if case == "geometric_lag":
         acc = [np.asarray(r.diagnostics["swap_accepted"]) for r in stream.raw]
         assert sum(int(a.any()) for a in acc) >= 3, "no swaps: the replaced path is untested"
