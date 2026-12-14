@@ -1175,14 +1175,19 @@ def _center_extract(s, st):
             "hyper": np.concatenate([np.ravel(x) for x in jax.tree.leaves(st.chart_hyperparams)])}
 
 
-def _replay_chain(adapters, stream):
+def _replay_chain(adapters, stream, force=None):
     """``replay`` for several adapters run in order each iteration (base-first, as the chain
-    runs them): ``[(state, [a, ...]), ...]``."""
+    runs them): ``[(state, [a, ...]), ...]``. ``force`` (``{j: [state before iteration i, or
+    None]}``) teacher-forces adapter ``j``: its state is reset to the given one before each step,
+    so the replay checks one step at a time instead of carrying its own iterate forward."""
     from mimcs.samplers.adapters import StepInfo
     steps = [jax.jit(ad.step) for ad in adapters]
     a = [ad.init(stream.raw[0]) for ad in adapters]
     out = []
-    for p, r in zip(stream.pre, stream.raw):
+    for i, (p, r) in enumerate(zip(stream.pre, stream.raw)):
+        for j, states in (force or {}).items():
+            if states[i] is not None:
+                a[j] = jax.tree.map(jnp.asarray, states[i])
         st = r
         for j, step in enumerate(steps):
             a[j], st, _ = step(a[j], st, StepInfo(pre=p, raw=r))
@@ -1360,8 +1365,21 @@ def _pt_cases():
 
 def _pt_extract(s, st):
     # eigenvector-built leaves sign-free: GPU and CPU eigensolvers pick vector signs differently
+    hosts = [getattr(h, "_astate", {}) for h in s._adapt_hosts]
     return {"params": _flat(_sign_fixed_params(st.ham_params)), "log_prob": np.ravel(st.log_prob),
-            "grads": _flat(st.potential_grads), "step": np.ravel(st.step_size)}
+            "grads": _flat(st.potential_grads), "step": np.ravel(st.step_size),
+            # the rung hosts' adapter states, stacked over rungs: the vmapped adapter's layout
+            "astate": {name: jax.tree.map(lambda *x: np.stack(x), *(h[name] for h in hosts))
+                       for name in hosts[0]}}
+
+
+def _pt_forced(stream, chain):
+    """Teacher forcing for the per-temperature adapter: before iteration i, the reference's own
+    per-rung adapter state after iteration i - 1 (none before the first step: both init alike)."""
+    j = [a.name for a in chain].index("per_temperature")
+    names = [ad.name for ad in chain[j].adapters]
+    states = [None] + [{n: o["astate"][n] for n in names} for o in stream.out[:-1]]
+    return {j: states}
 
 
 def _pt_pairs(stream, out):
@@ -1414,12 +1432,30 @@ def _pt_stream(case, n=150):
                                   "covariance", "beta_min_free", "fixed_ladder", "joint",
                                   "per_rung_step", "pt_blocks", "pt_geo_labels"])
 def test_pt_port_replays_the_host_loop_and_the_legacy_ladder(case, x64):
-    """The per-rung vmap and the ladder adapter, open loop over the frozen PT machinery's stream:
-    every rung's mass parameters (all blocks), the ladder, the reseeded caches and the step size."""
+    """The per-rung vmap and the ladder adapter over the frozen PT machinery's stream: every rung's
+    mass parameters (all blocks), the ladder, the reseeded caches and the step size.
+
+    One step at a time on every backend: the per-temperature adapter is teacher-forced to the
+    reference hosts' own state before each step. Open loop (the replay carrying its own iterate)
+    only on the CPU, where the vmap is the per-rung loop bit for bit: elsewhere the batched kernels
+    round differently, and an expansive iterate amplifies that --- `pt_blocks`'s hot-rung dense
+    block under the Cholesky step takes 1e-12 to O(1) in ~120 iterations (GH200: past 1e-10 at
+    iteration 40, 0.89 by 150; `writeups/adapter_ports_replay.md`)."""
     stream, chain = _pt_stream(case)
-    out = _replay_chain(chain, stream)
+    force = _pt_forced(stream, chain)
+    out = _replay_chain(chain, stream, force=force)
     got = worst(_pt_pairs(stream, out))
-    assert max(got.values()) <= 1e-10, f"{got}\n{_pt_params_breakdown(stream, out)}"
+    assert max(got.values()) <= 1e-10, f"one step: {got}\n{_pt_params_breakdown(stream, out)}"
+    if jax.default_backend() == "cpu":
+        out = _replay_chain(chain, stream)
+        got = worst(_pt_pairs(stream, out))
+        assert max(got.values()) <= 1e-10, f"open loop: {got}\n{_pt_params_breakdown(stream, out)}"
+        # the captured reference states are the replay's own: the forcing maps names and rungs
+        # right (so it cannot pass by feeding the port something it ignores)
+        j = next(iter(force))
+        for i, ((_, a), o) in enumerate(zip(out, stream.out)):
+            ref = {n: o["astate"][n] for n in a[j]}
+            assert rel(_flat(a[j]), _flat(ref)) <= 1e-10, f"astate differs at iteration {i}"
     if case == "geometric_lag":
         acc = [np.asarray(r.diagnostics["swap_accepted"]) for r in stream.raw]
         assert sum(int(a.any()) for a in acc) >= 3, "no swaps: the replaced path is untested"
@@ -1428,13 +1464,13 @@ def test_pt_port_replays_the_host_loop_and_the_legacy_ladder(case, x64):
     host = pt.adapters[0]
     attr = "kappa" if hasattr(host, "kappa") else "n0"
     setattr(host, attr, getattr(host, attr) + 0.01)
-    control = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
+    control = worst(_pt_pairs(stream, _replay_chain(chain, stream, force=force)))
     setattr(host, attr, getattr(host, attr) - 0.01)
     assert control["params"] > 1e-6, control
     ladder = next(a for a in chain if a.name == "ladder")
     if ladder.active:
         ladder.kappa += 0.01
-        control = worst(_pt_pairs(stream, _replay_chain(chain, stream)))
+        control = worst(_pt_pairs(stream, _replay_chain(chain, stream, force=force)))
         ladder.kappa -= 0.01
         assert control["params"] > 1e-6 and control["log_prob"] > 1e-8, control
 
