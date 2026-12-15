@@ -347,6 +347,13 @@ detail is load-bearing: as a static argument it would key the cache on its value
 The gather returns the same slices of the same buffers, so the stream is untouched — the draws are
 bit-identical, which is what makes this safe to change under seed-pinned tests.
 
+A third, `_take_jit`, serves the windowed loop (doc 02, "Windows"): `take(k, width)` returns the
+next `k` draws as one `(width, …)` block (indices clamped to the last slot, so a window cut short
+keeps its static width; the clamped rows are padding the window masks). `k` may not cross a
+refill — `available()` says how many draws are left, refilling first if none are — so a window's
+draws are exactly the ones `k` calls of `next()` would return, and `window_size` leaves the stream
+untouched (`tests/test_windows.py`).
+
 ## Buffer Sizing
 
 The allocation is `buffer_size × Σ_components prod(shape)` floats. Sizing guidance stated in terms

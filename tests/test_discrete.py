@@ -427,7 +427,9 @@ def test_a_gibbs_sweep_keeps_the_state_signature_so_the_kernel_compiles_once(sca
             return state._replace(log_prob=log_prob)
 
     for cls, compiles in ((algo, 1), (Verbatim, None)):
-        s = make_sampler_class(sweep, cls)(m, m.default_sample(), seed=0)
+        # the per-iteration loop, whose kernel compiles are what is counted (a window carries one
+        # signature by construction; the windowed loop is checked below)
+        s = make_sampler_class(sweep, cls)(m, m.default_sample(), seed=0, window_size=1)
         before = _signature(s.state)
         s.warmup(5)
         s.sample(5)
@@ -438,6 +440,11 @@ def test_a_gibbs_sweep_keeps_the_state_signature_so_the_kernel_compiles_once(sca
             assert _signature(s.state) == before
             assert np.asarray(s.get_samples_flat()).shape[0] == 5
             assert all(len(v) == 10 for v in s.diagnostics("all").values())   # not ragged
+    s = make_sampler_class(sweep, algo)(m, m.default_sample(), seed=0, window_size=4)
+    s.warmup(5)
+    s.sample(5)
+    assert s._windowed() and s._window_jit._cache_size() == 1 and _signature(s.state) == before
+    assert all(len(v) == 10 for v in s.diagnostics("all").values())
 
 
 def test_a_sampler_that_cannot_move_labels_refuses_the_model():

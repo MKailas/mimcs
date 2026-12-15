@@ -109,6 +109,14 @@ class RNGBuffer:
         # a cheap sampler's iteration. Built once here, so it is a cache hit from the second step
         # on; the cursor is a traced argument, not a static one, or every step would retrace.
         self._gather_jit = jax.jit(lambda bufs, i: {k: v[i] for k, v in bufs.items()})
+        # A window's draws (``take``): ``width`` consecutive slots from the cursor in one gather,
+        # indices clamped to the last slot so a window cut short by the refill boundary still
+        # has its static width (the clamped tail is padding the sampler masks).
+        self._take_jit = jax.jit(
+            lambda bufs, i, width: {k: jnp.take(v, jnp.minimum(i + jnp.arange(width),
+                                                                v.shape[0] - 1), axis=0)
+                                    for k, v in bufs.items()},
+            static_argnums=2)
 
     @property
     def buffer_size(self) -> int:
@@ -123,6 +131,28 @@ class RNGBuffer:
         draw = self._gather_jit(self._buffers, self._cursor)
         self._cursor += 1
         return draw
+
+    def available(self) -> int:
+        """Draws left before the next refill, refilling first if none are (a refill happens at
+        the same point of the key sequence whenever it is triggered, so refilling now rather than
+        at the next draw changes nothing)."""
+        if self._buffers is None or self._cursor >= self._buffer_size:
+            self._replenish()
+        return self._buffer_size - self._cursor
+
+    def take(self, k: int, width: int) -> dict:
+        """The next ``k`` draws as one window of ``width`` rows, ``{name: (width, *shape)}``:
+        rows ``0..k-1`` are exactly what ``k`` calls of :meth:`next` return, the rest repeat the
+        last slot of the buffer (padding). ``k`` may not cross a refill (``k <= available()``),
+        so the stream is the one :meth:`next` serves; ``k = 0`` advances nothing."""
+        if not 0 <= k <= self.available():
+            raise ValueError(f"take({k}, ...) crosses the refill: {self.available()} draw(s) "
+                             f"left in this buffer")
+        if k > width:
+            raise ValueError(f"take({k}, {width}): more draws than the window has rows")
+        draws = self._take_jit(self._buffers, self._cursor, int(width))
+        self._cursor += k
+        return draws
 
     def _replenish(self) -> None:
         self._refills += 1

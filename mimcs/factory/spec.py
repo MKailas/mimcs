@@ -382,7 +382,7 @@ class SamplerSpec:
                          if self.step_size_init else "step size as set")
         return " + ".join(parts)
 
-    def build(self, *, seed: int = 0, init=None, buffer_size=None):
+    def build(self, *, seed: int = 0, init=None, buffer_size=None, window_size=None):
         """Instantiate the sampler this spec describes.
 
         ``init`` is the starting position, and what it names is **kept** by ``initialize()``:
@@ -400,9 +400,12 @@ class SamplerSpec:
 
         ``buffer_size`` sizes the RNG buffer (:class:`~mimcs.rng.RNGBuffer`); ``None`` leaves it to
         ``algo_kwargs`` or the default. Note it is **not** stream-neutral --- see ``build_sampler``.
+        ``window_size`` is the iterations per compiled call of ``warmup``/``sample`` (default 100;
+        1 is the per-iteration loop), the same way: a speed knob that changes no draw.
         """
         from .build import build_sampler
-        return build_sampler(self, seed=seed, init=init, buffer_size=buffer_size)
+        return build_sampler(self, seed=seed, init=init, buffer_size=buffer_size,
+                             window_size=window_size)
 
 
 def default_spec(model, evidence=None) -> SamplerSpec:

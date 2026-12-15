@@ -130,8 +130,45 @@ rung hosts run before the ladder's reseed. So an adapter runs in one of two ways
   migration and keeps third-party legacy mixins working. `fuse_adapters=False` runs every adapter
   in-chain (debugging; an oracle for the fused path). A PT rung host runs adapters in-chain.
 
-With no adapter the loop is exactly the legacy one (`_kernel_jit`, the same calls in the same
-order), and `tests/test_loop_golden.py` pins it bitwise.
+With no adapter and `window_size=1` the loop is exactly the legacy one (`_kernel_jit`, the same
+calls in the same order), and `tests/test_loop_golden.py` pins the loop bitwise.
+
+### Windows: `window_size` iterations per compiled call
+
+Once every adapter is fused, nothing needs the host between two iterations except the record and
+termination's observation, so `warmup()` and `sample()` run **windows** (default
+`window_size=100`, a constructor / `spec.build` / `make_sampler` argument like `buffer_size`):
+one compiled call is a `lax.scan` of `window_size` slots over the program body (draw → kernel →
+fused adapters), each slot emitting the record row the per-iteration loop would have committed
+(diagnostics, step size, adapter records, the retained draw / labels / score, the derived
+quantities' inputs, and `_window_rows`). The host is back only at window ends, where
+`_commit_window` appends the rows in order and the window-aware hooks (`_window_hooks`) observe.
+
+- **One executable.** A traced count of live slots masks the rest (they pass the carry through),
+  so a window cut short and the sampling phase (traced `adapting`) run the same compiled call;
+  `compile()` compiles it with no live slot. The per-iteration program is not compiled.
+- **Exactly the per-iteration stream.** A window takes its draws from the RNG buffer
+  (`RNGBuffer.take`) and never crosses a refill; it never runs past the next `_next_boundary`, so
+  `should_stop()` is asked exactly where it could flip and warmup ends at the same iteration;
+  `warmup(n)` twice continues. `window_size` is therefore a speed knob, not a stream parameter
+  (unlike `buffer_size`). Fixed-mass sampling, score mass, step size, Gibbs labels, derived
+  quantities (`lax.map` over the window), centering and PT with labels and the ladder are bitwise
+  the per-iteration loop on CPU (`tests/test_windows.py`). Some adapters' arithmetic compiles
+  differently inside the scan (the low-rank, shaped and learned-metric updates: an ulp, x64 1e-14,
+  at the first iteration), which NUTS then amplifies: those chains move once, as fusion did.
+- **When the loop stays per-iteration.** `window_size=1`; an adapter in-chain (a legacy hook below
+  it, or `fuse_adapters=False`); a `_preprocess_hooks` anywhere (the PT host loop); a legacy
+  `_postprocess_hooks` without a window form; an undeclared `should_stop`; or a loop patched on the
+  instance (`step`, `preprocess`, `postprocess`, `_preprocess_hooks`, `_postprocess_hooks`,
+  `_kernel_jit` --- a capture or a recording hook must see every iteration). A kernel whose
+  transition changes the state's signature takes single steps until it stops changing (the scan
+  carries one).
+- **A window form for an observer.** A mixin whose legacy hook only *reads* the state (termination
+  buffers `state.sample` and checks at its boundaries) adds `_window_rows(state)` (traced: the
+  arrays it reads, stacked over the window) and `_window_hooks(rows, n)` (host: the same
+  observation for the window's `n` iterations). The windowed loop then runs past it, and its
+  `should_stop()` flips can only fall on a window end --- so the declared boundaries must be right,
+  which the per-iteration loop enforces and a window cannot check.
 
 **Ports and their oracle.** A port is held, open loop, against its legacy mixin frozen in
 `tests/_legacy_adaptation.py` on one recorded stream (`tests/_replay.py`, `tests/test_port_replay.py`):

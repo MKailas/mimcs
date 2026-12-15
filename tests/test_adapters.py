@@ -196,7 +196,8 @@ def test_a_round_two_learned_metric_sampler_fuses_its_whole_adaptation():
     for cls in (MetricAdaptation, ScoreMassAdaptation, LineSearchStepSizeAdaptation):
         assert s._adapter_mode(cls) == "fused"
     s.warmup(30)
-    assert s._program_jit is not None and s._kernel_jit._cache_size() == 0
+    assert s._windowed() and s._window_jit._cache_size() == 1         # windows of the program
+    assert s._program_jit is None and s._kernel_jit._cache_size() == 0
 
 
 # --- parallel tempering: adapters run in-chain on every rung host ------------------------------- #
@@ -393,13 +394,17 @@ def test_a_hook_that_changes_the_state_before_super_cannot_silently_drop_fused_w
         s.warmup(2)
 
 
-def test_compile_compiles_the_one_program_both_phases_run():
-    s = _toy_sampler(ToyStepSize)
+@pytest.mark.parametrize("window", [1, 8])
+def test_compile_compiles_the_one_program_both_phases_run(window):
+    """Per iteration the program, under windows the window: compiled once, by compile()."""
+    s = _toy_sampler(ToyStepSize, window_size=window)
     s.compile()
-    n = s._program_jit._cache_size()
+    jit = s._program_jit if window == 1 else s._window_jit
+    n = jit._cache_size()
     _run(s, 20, 10)
-    assert n == 1 and s._program_jit._cache_size() == 1
+    assert n == 1 and jit._cache_size() == 1
     assert s._kernel_jit._cache_size() == 0
+    assert (s._program_jit is None) == (window > 1)
     plain = _run(_toy_sampler(ToyStepSize), 20, 10)
     _same_run(s, plain, names=("toy_rm",))             # and compile() moved nothing
 
@@ -492,5 +497,6 @@ def test_a_factory_parallel_tempering_sampler_fuses_its_whole_adaptation():
     assert {"per_temperature", "ladder", "step_size"} <= names
     assert {a.name for a in s._fused()} == names
     s.warmup(40)
-    assert s._kernel_jit._cache_size() == 0 and s._program_jit._cache_size() == 1
+    assert s._windowed() and s._window_jit._cache_size() == 1 and s._program_jit is None
+    assert s._kernel_jit._cache_size() == 0
     assert all(int(h.adaptation_state("score_mass")["count"]) == 40 for h in s._adapt_hosts)

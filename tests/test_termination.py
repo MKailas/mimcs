@@ -877,11 +877,16 @@ def test_an_undeclared_should_stop_counts_every_iteration_as_a_boundary():
 
 
 def test_a_flip_off_the_declared_boundaries_raises():
-    """Control first: declaring the true flip iteration (7) runs; declaring 9 must raise."""
-    ok = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=7)(correlated_gaussian().model, 0)
-    assert ok._boundary_after(0) == 7
-    ok.warmup(20)
-    assert ok._warmup_seen == 7
-    bad = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=9)(correlated_gaussian().model, 0)
+    """Control first: declaring the true flip iteration (7) runs, windowed or not; declaring 9
+    must raise. The check is the per-iteration loop's: a window runs to the declared boundary and
+    asks only there, which is exactly why the declaration has to be right."""
+    for window in (1, 4):
+        ok = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=7, window_size=window)(
+            correlated_gaussian().model, 0)
+        assert ok._boundary_after(0) == 7
+        ok.warmup(20)
+        assert ok._warmup_seen == 7
+    bad = nuts(extra_mixins=(_DeclaresSeven,), declare_boundary=9, window_size=1)(
+        correlated_gaussian().model, 0)
     with pytest.raises(RuntimeError, match="_next_boundary"):
         bad.warmup(20)

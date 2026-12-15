@@ -404,14 +404,14 @@ def test_exact_gibbs_reads_the_proposal_stream_and_not_the_acceptance_one():
         s = GIBBS_ONLY(model, model.default_sample(), seed=0, discrete_update=methods)
         s.initialize()
         if corrupt:
-            orig = s._rng_buffer.next
+            buf = s._rng_buffer
+            orig_next, orig_take = buf.next, buf.take
 
-            def patched():
-                raw = dict(orig())
+            def zeroed(raw):
                 # zeros make log(u) = -inf, so a Metropolis step rejects everything
-                raw["discrete_accept"] = jnp.zeros_like(raw["discrete_accept"])
-                return raw
-            s._rng_buffer.next = patched
+                return {**raw, "discrete_accept": jnp.zeros_like(raw["discrete_accept"])}
+            buf.next = lambda: zeroed(orig_next())                  # the per-iteration loop
+            buf.take = lambda k, width: zeroed(orig_take(k, width))  # windows
         s.warmup(50)
         s.sample(300)
         return np.asarray(s.get_discrete_flat())
@@ -487,13 +487,16 @@ def test_a_metropolis_only_model_is_bit_for_bit_unchanged(name):
         pytest.skip(f"golden NUTS draws were captured under JAX {GOLDEN_JAX}, "
                     f"not {jax.__version__}")
     golden = np.load(pathlib.Path(__file__).parent / "data" / "golden_discrete.npz")
+    # The goldens are the per-iteration loop's (window_size=1): inside a window the `scan`
+    # model's kernel --- a DSL scan nested in the window's --- compiles an ulp differently
+    # (accept_prob at warmup iteration 5, x64 rel 3e-14), and NUTS amplifies it.
     if name == "binary":
         m, _ = _binary_model()
-        s = GIBBS_ONLY(m, m.default_sample(), seed=0, buffer_size=1024)
+        s = GIBBS_ONLY(m, m.default_sample(), seed=0, buffer_size=1024, window_size=1)
     else:
         m = mimcs.compile_model(SCAN if name == "scan" else LOOP, data=_data())
         s = NUTS_GIBBS(m, m.default_sample(), seed=0, buffer_size=1024,
-                       extra_uturn_checks=False)
+                       extra_uturn_checks=False, window_size=1)
     s.initialize()
     s.warmup(200)
     s.sample(500)
