@@ -1030,11 +1030,15 @@ def test_the_rungs_adapt_in_one_compiled_program():
                            extra_mixins=(RobbinsMonroStepSize,))
     assert isinstance(s, PerTemperatureAdaptation)
     assert {a.name for a in s._fused()} == {"per_temperature", "ladder", "step_size"}
-    s.warmup(30)
-    s.sample(5)
-    assert s._program_jit._cache_size() == 1
-    assert s._kernel_jit._cache_size() == 0
-    assert not hasattr(s, "_pt_split_jits") and not hasattr(s, "_pt_stack_jit")
+    for window in (1, 8):                         # the program per iteration, or its windows
+        s = parallel_tempering(m, n_temperatures=3, seed=0, adapt_mixins=(ScoreMassAdaptation,),
+                               extra_mixins=(RobbinsMonroStepSize,), window_size=window)
+        s.warmup(30)
+        s.sample(5)
+        jit = s._program_jit if window == 1 else s._window_jit
+        assert s._windowed() == (window > 1) and jit._cache_size() == 1
+        assert s._kernel_jit._cache_size() == 0
+        assert not hasattr(s, "_pt_split_jits") and not hasattr(s, "_pt_stack_jit")
 
 
 def test_the_host_loop_splits_and_stacks_in_one_compiled_dispatch_each():

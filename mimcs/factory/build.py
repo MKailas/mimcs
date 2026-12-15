@@ -639,7 +639,7 @@ def _init_position(spec, init) -> tuple:
     return np.asarray(sample, dtype=float), fixed
 
 
-def build_sampler(spec, *, seed: int = 0, init=None, buffer_size=None):
+def build_sampler(spec, *, seed: int = 0, init=None, buffer_size=None, window_size=None):
     """Construct the sampler described by ``spec``.
 
     ``buffer_size`` sizes the RNG buffer. ``None`` (the default) means "unspecified", leaving
@@ -649,6 +649,11 @@ def build_sampler(spec, *, seed: int = 0, init=None, buffer_size=None):
     that is dominated by ``leaf_select`` and so is ~21 MB at the defaults almost regardless of the
     model's dimension (doc 03). It is not stream-neutral --- two runs at the same seed and
     different ``buffer_size`` agree only up to the first refill.
+
+    ``window_size`` is the iterations ``warmup``/``sample`` run per compiled call (doc 02,
+    "Windows"); ``None`` leaves ``spec.algo_kwargs["window_size"]`` or the default (100) in force,
+    anything else overrides both. Unlike ``buffer_size`` it *is* stream-neutral: a window never
+    crosses a refill or a termination boundary. 1 is the per-iteration loop.
     """
     model = spec.model
     algo_name, tempered = _base_name(spec)
@@ -832,15 +837,18 @@ def build_sampler(spec, *, seed: int = 0, init=None, buffer_size=None):
                     **scales}
     if buffer_size is not None:
         kwargs["buffer_size"] = buffer_size      # an explicit argument beats the spec's own
+    if window_size is not None:
+        kwargs["window_size"] = window_size
     if model.discrete_dim:
         log.info("discrete: %s", ", ".join(str(d) for d in spec.discrete))
     log.info("building %s over %d kinetic block(s) [%s], %s, adaptations %s, "
-             "seed %d, rng buffer %s", spec.base, len(kinetics),
+             "seed %d, rng buffer %s, window %s", spec.base, len(kinetics),
              ", ".join(f"{k.id}[{b.kind}]" for k, b in zip(kinetics, spec.blocks)),
              "no integrator (static base)" if static else
              (spec.integrator + (f" {spec.integrator_params}" if spec.integrator_params else "")
               + " integrator"),
-             [m.__name__ for m in mixins], seed, kwargs.get("buffer_size", "default"))
+             [m.__name__ for m in mixins], seed, kwargs.get("buffer_size", "default"),
+             kwargs.get("window_size", "default"))
     if tempered:
         return _build_tempered(spec, _BASE[algo_name], kinetics, mixins, kwargs,
                                seed=seed, position=position)

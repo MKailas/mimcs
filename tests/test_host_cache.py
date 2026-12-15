@@ -93,21 +93,27 @@ def _gauss_sampler(seed=0, **kw):
     return nuts(**kw)(m, seed)
 
 
-#: the two loop paths: every adaptation fused into one compiled program (``_program_jit``, the
-#: default since every library adaptation is an adapter), and the plain kernel with the adapters
-#: in-chain (``fuse_adapters=False``; ``_kernel_jit``)
-PATHS = {"fused": dict(), "kernel": dict(fuse_adapters=False)}
+#: the loop paths: windows of the fused program (``_window_jit``, the default), the per-iteration
+#: loop with every adaptation fused into one compiled program (``_program_jit``), and the plain
+#: kernel with the adapters in-chain (``fuse_adapters=False``; ``_kernel_jit``)
+PATHS = {"window": dict(window_size=4), "fused": dict(window_size=1),
+         "kernel": dict(fuse_adapters=False)}
 
 
 def _transition_jit(s, path):
-    return s._program() if path == "fused" else s._kernel_jit
+    return {"window": s._window, "fused": s._program}.get(path, lambda: s._kernel_jit)()
+
+
+#: where each path's compiled call lives on the sampler
+_ATTR = {"window": "_window_jit", "fused": "_program_jit", "kernel": "_kernel_jit"}
 
 
 def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
     """Inside `sample()` a transition's record is committed only after the next kernel has been
     dispatched, so the host copies overlap device work; the store must be complete (and in order)
-    when `sample()` returns, and nothing may be left pending."""
-    s = _gauss_sampler()
+    when `sample()` returns, and nothing may be left pending. (The per-iteration loop's mechanism:
+    a window commits its records together, after it returns.)"""
+    s = _gauss_sampler(window_size=1)
     s.warmup(50)
     seen = []
     commit = s._commit_record
@@ -125,25 +131,29 @@ def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
 
 @pytest.mark.parametrize("path", list(PATHS))
 def test_an_error_inside_sample_still_leaves_a_consistent_store(path):
+    """The failing call is the 6th iteration's, or (windows of 4) the 2nd window's: everything
+    before it is stored, nothing of it."""
     s = _gauss_sampler(**PATHS[path])
     s.warmup(20)
-    attr = "_program_jit" if path == "fused" else "_kernel_jit"
+    attr = _ATTR[path]
     kernel, calls = getattr(s, attr), []
     assert kernel is not None
+    fail_at, kept = (2, 4) if path == "window" else (6, 5)
 
     def failing(*args):
         calls.append(1)
-        if len(calls) == 6:
+        if len(calls) == fail_at:
             raise RuntimeError("boom")
         return kernel(*args)
     setattr(s, attr, failing)
     with pytest.raises(RuntimeError, match="boom"):
         s.sample(10)
-    assert len(s._samples) == 5 and s._pending is None and not s._pipeline
-    assert len(s._diag_phase) == 25 and all(len(v) == 25 for v in s._diag.values())
+    assert len(s._samples) == kept and s._pending is None and not s._pipeline
+    assert len(s._diag_phase) == 20 + kept
+    assert all(len(v) == 20 + kept for v in s._diag.values())
     setattr(s, attr, kernel)
     s.sample(5)                                               # and it carries on normally
-    assert len(s._samples) == 10
+    assert len(s._samples) == kept + 5
 
 
 # --- compile() --------------------------------------------------------------------------------- #
@@ -154,7 +164,7 @@ def test_compile_warms_the_kernel_and_changes_nothing(path):
     afterwards the loop must not compile it again, and the chain must be bit-identical to one
     without the call."""
     a, b = _gauss_sampler(seed=3, **PATHS[path]), _gauss_sampler(seed=3, **PATHS[path])
-    assert bool(a._fused()) == (path == "fused")
+    assert bool(a._fused()) == (path != "kernel") and a._windowed() == (path == "window")
     state = a.state
     assert a.compile() is a
     assert a.state is state                                   # nothing moved
@@ -206,7 +216,7 @@ def test_a_fused_warmup_iteration_reads_the_host_in_one_wait(monkeypatch):
     from mimcs.factory import default_spec
     from mimcs.testing import correlated_gaussian
     spec = default_spec(correlated_gaussian().model)        # classifier termination on top
-    s = spec.build(seed=0)
+    s = spec.build(seed=0, window_size=1)                   # the per-iteration loop's reads
     assert s._fused() and spec.terminate == "classifier"
     s.warmup(3)                                             # compile outside the count
     counts = {"batches": 0, "lone": 0}

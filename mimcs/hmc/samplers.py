@@ -142,7 +142,8 @@ class BaseHMC(BaseSampler):
 
     def __init__(self, model, init_position, *, step_size: float = 0.5,
                  metric: str = "diagonal", potentials=None, kinetic=None, kinetics=None,
-                 integrator=None, seed: int = 0, buffer_size: int = 1024, **kwargs):
+                 integrator=None, seed: int = 0, buffer_size: int = 1024,
+                 window_size: int = 100, **kwargs):
         # Components must exist before super().__init__(), which queries the kinetics
         # for their RNG draw components and builds the initial state. ``kinetics`` is a list
         # of kinetic components (one per coordinate block); a single ``kinetic`` or a
@@ -164,7 +165,7 @@ class BaseHMC(BaseSampler):
                   [f"{k.id}[{type(k).__name__}]" for k in self.kinetics],
                   type(self.integrator).__name__, fmt(step_size))
         super().__init__(model, init_position, seed=seed, buffer_size=buffer_size,
-                         step_size=step_size, **kwargs)
+                         window_size=window_size, step_size=step_size, **kwargs)
 
     # --- RNG: each kinetic declares its (id-namespaced) draws; HMC adds the accept threshold ---
 

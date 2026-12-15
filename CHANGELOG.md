@@ -51,6 +51,17 @@
   per-iteration record read the *adapted* state, but `postprocess` prefetched the raw one: three
   device->host waits an iteration instead of Stage 1's one. It now prefetches the adapted state's
   reads, step size and adapter records together. Values unchanged.
+- **Windows** (GPU warmup plan, Stage 3). `warmup()` and `sample()` run `window_size` iterations
+  per compiled call (default 100; `window_size=` on the constructor, `spec.build` and
+  `make_sampler`, like `buffer_size`; 1 is the per-iteration loop): a `lax.scan` of the fused
+  program, the records committed and termination's observation and check run at window ends. One
+  executable serves every window length and both phases. Windows never cross an RNG refill or a
+  termination boundary, so draws, stopping iteration and stores are the per-iteration loop's ---
+  bitwise on CPU for fixed-mass sampling, score mass, step size, Gibbs labels, derived quantities,
+  centering and PT with labels; the low-rank, shaped and learned-metric updates compile an ulp
+  differently inside the scan, so those chains move once. A legacy hook, an in-chain adapter or a
+  patched loop keeps the per-iteration loop. Termination gained a window form (`_window_rows`,
+  `_window_hooks`).
 
 ## v0.1.24
 

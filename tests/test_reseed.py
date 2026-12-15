@@ -129,7 +129,7 @@ def test_the_reseed_is_compiled_once_not_once_per_call():
     the cached ``_reseed_jit``, which must compile once however many times it is called."""
     s = nuts(unit_vector_center=True, terminate=None)(von_mises_fisher(kappa=5.0).model, 0)
     s.initialize().warmup(120)                    # past ``unit_vector_min_samples``, so it reseeds
-    assert s._fused() and s._program_jit._cache_size() == 1
+    assert s._fused() and s._windowed() and s._window_jit._cache_size() == 1
     for _ in range(3):                            # the eager path
         s.state = s.state_at_coordinate(s.state, s.state.coordinate, sample=s.state.sample)
     assert s._reseed_jit._cache_size() == 1

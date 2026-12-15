@@ -15,12 +15,12 @@ For configuration, work with the prototype directly::
 ``(samples, coordinates, gradients)`` tuple/dict --- in any combination (see
 :func:`mimcs.factory.evidence.normalize`).
 
-Build-time arguments (``seed``, ``init``, ``buffer_size``) go to ``build``; everything else is a
-decision recorded on the spec, and ``spec.rationale`` says which rule set what and why. Beyond the
-blocks, the spec carries the base algorithm (including the parallel-tempered ``pt_`` counterparts),
-the integrator and its options, the mass adaptation, centering, the warmup-termination
-criterion, and --- for a model with integer parameters --- which proposal the discrete
-discrete sweep gives each integer parameter (``spec.discrete``). See
+Build-time arguments (``seed``, ``init``, ``buffer_size``, ``window_size``) go to ``build``;
+everything else is a decision recorded on the spec, and ``spec.rationale`` says which rule set what
+and why. Beyond the blocks, the spec carries the base algorithm (including the parallel-tempered
+``pt_`` counterparts), the integrator and its options, the mass adaptation, centering, the
+warmup-termination criterion, and --- for a model with integer parameters --- which proposal
+the discrete sweep gives each integer parameter (``spec.discrete``). See
 ``docs/reference/sampler_factory.md`` for the field-by-field reference.
 """
 
@@ -113,7 +113,8 @@ def _metric_regression_options(param_budget_mult, param_budget_add, include_bare
     return out
 
 
-def make_sampler(model, *results, seed: int = 0, init=None, buffer_size=None, blocks=None,
+def make_sampler(model, *results, seed: int = 0, init=None, buffer_size=None, window_size=None,
+                 blocks=None,
                  recompute_gradients: bool = True, param_budget_mult: int | None = None,
                  param_budget_add: int | None = None, include_bare: bool | None = None):
     """Build a sampler for ``model``, tailored to ``*results`` (the one-liner).
@@ -127,7 +128,7 @@ def make_sampler(model, *results, seed: int = 0, init=None, buffer_size=None, bl
                    recompute_gradients=recompute_gradients,
                    param_budget_mult=param_budget_mult, param_budget_add=param_budget_add,
                    include_bare=include_bare).build(
-                       seed=seed, init=init, buffer_size=buffer_size)
+                       seed=seed, init=init, buffer_size=buffer_size, window_size=window_size)
 
 
 __all__ = [
