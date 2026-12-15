@@ -487,16 +487,13 @@ def test_a_metropolis_only_model_is_bit_for_bit_unchanged(name):
         pytest.skip(f"golden NUTS draws were captured under JAX {GOLDEN_JAX}, "
                     f"not {jax.__version__}")
     golden = np.load(pathlib.Path(__file__).parent / "data" / "golden_discrete.npz")
-    # The goldens are the per-iteration loop's (window_size=1): inside a window the `scan`
-    # model's kernel --- a DSL scan nested in the window's --- compiles an ulp differently
-    # (accept_prob at warmup iteration 5, x64 rel 3e-14), and NUTS amplifies it.
     if name == "binary":
         m, _ = _binary_model()
-        s = GIBBS_ONLY(m, m.default_sample(), seed=0, buffer_size=1024, window_size=1)
+        s = GIBBS_ONLY(m, m.default_sample(), seed=0, buffer_size=1024)
     else:
         m = mimcs.compile_model(SCAN if name == "scan" else LOOP, data=_data())
         s = NUTS_GIBBS(m, m.default_sample(), seed=0, buffer_size=1024,
-                       extra_uturn_checks=False, window_size=1)
+                       extra_uturn_checks=False)
     s.initialize()
     s.warmup(200)
     s.sample(500)

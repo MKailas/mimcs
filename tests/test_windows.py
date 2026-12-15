@@ -3,11 +3,10 @@ compiled call, and the loop around them is the per-iteration loop's --- the same
 records in the same order, termination checks at the same iterations, warmup ending at the same
 iteration, ``warmup(n)`` twice continuing.
 
-Pinned bit for bit on configurations whose arithmetic XLA compiles identically inside the window's
-``lax.scan`` (fixed-mass sampling, score mass, step size, Gibbs labels, derived quantities,
-centering, PT with labels and the ladder). Not every adapter is: the low-rank, shaped and
-learned-metric updates move by an ulp inside the scan (x64 1e-14 at the first iteration), which
-NUTS then amplifies --- the proposal's "ulp level, once", like Stage 2's fusion.
+Pinned bit for bit on the CPU, on every golden configuration. (The window's first form, a
+``lax.scan`` with each slot masked by ``lax.cond``, compiled the low-rank, shaped and learned-metric
+updates and a nested-scan DSL kernel an ulp differently; the ``while_loop`` compiles them as the
+per-iteration program does.)
 """
 import sys
 import pathlib
@@ -93,10 +92,13 @@ def test_fixed_mass_sampling_is_bitwise_in_windows():
     _same(*out)
 
 
-@pytest.mark.parametrize("case", ["gibbs3", "generated", "centering", "pt_geo_labels"])
+@pytest.mark.parametrize("case", ["factory_blocks", "geometric_shaped", "gibbs3", "generated",
+                                  "centering", "pt_blocks", "pt_geo_labels"])
 def test_golden_configurations_window_bit_for_bit(case):
-    """Gibbs labels and their marginal table, derived quantities (mapped over each window),
-    centering, and PT with per-rung labels and the ladder."""
+    """Every golden configuration: the factory's mixed blocks (dense, low rank, learned metric,
+    softness), the geometric target on a shaped block, Gibbs labels and their marginal table,
+    derived quantities (mapped over each window), centering, PT with mixed blocks, and PT with
+    per-rung labels and the ladder."""
     from _golden_stage1_capture import golden_cases
     build, warm, draws = golden_cases()[case]
     runs = []

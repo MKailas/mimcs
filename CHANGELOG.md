@@ -53,15 +53,16 @@
   reads, step size and adapter records together. Values unchanged.
 - **Windows** (GPU warmup plan, Stage 3). `warmup()` and `sample()` run `window_size` iterations
   per compiled call (default 100; `window_size=` on the constructor, `spec.build` and
-  `make_sampler`, like `buffer_size`; 1 is the per-iteration loop): a `lax.scan` of the fused
-  program, the records committed and termination's observation and check run at window ends. One
-  executable serves every window length and both phases. Windows never cross an RNG refill or a
-  termination boundary, so draws, stopping iteration and stores are the per-iteration loop's ---
-  bitwise on CPU for fixed-mass sampling, score mass, step size, Gibbs labels, derived quantities,
-  centering and PT with labels; the low-rank, shaped and learned-metric updates compile an ulp
-  differently inside the scan, so those chains move once. A legacy hook, an in-chain adapter or a
-  patched loop keeps the per-iteration loop. Termination gained a window form (`_window_rows`,
-  `_window_hooks`).
+  `make_sampler`, like `buffer_size`; 1 is the per-iteration loop): a `lax.while_loop` over the
+  fused program with a traced trip count (one executable for every window length and both
+  phases), the records committed and termination's observation and check run at window ends.
+  Windows never cross an RNG refill or a termination boundary, so draws, stopping iteration and
+  stores are the per-iteration loop's (bitwise on CPU on every golden configuration). GPU (GH200,
+  x64, 8 seeds): warmup and sampling 2-3 ms/iteration cheaper, 0.15-0.54x on small models, 0.88x
+  bci r1. A first form, a `lax.scan` with each slot masked by `lax.cond`, cost parallel tempering
+  24% per gradient (state copies inside the trajectory loops) and is replaced. A legacy hook, an
+  in-chain adapter or a patched loop keeps the per-iteration loop. Termination gained a window
+  form (`_window_rows`, `_window_hooks`).
 
 ## v0.1.24
 
