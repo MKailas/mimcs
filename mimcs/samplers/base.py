@@ -16,11 +16,11 @@ must not, be JIT-compiled. The kernel is the only JIT-compiled, pure part.
 
 **Windows.** When nothing in the sampler needs the host between iterations --- every adapter
 fused, no legacy pre/postprocess hook but window-aware observers (termination) --- ``warmup`` and
-``sample`` run ``window_size`` iterations per compiled call instead: a ``lax.scan`` of the same
-program (draw, kernel, fused adaptation, the per-iteration record rows), with the host back only at
-window ends, where the records are committed and termination observes and checks. Windows end at
-termination's boundaries and never cross an RNG refill, so the stream, the adapted values and the
-stopping iteration are the per-iteration loop's (``docs/design/02``, "Windows").
+``sample`` run ``window_size`` iterations per compiled call instead: a ``lax.while_loop`` over the
+same program (draw, kernel, fused adaptation, the per-iteration record rows), with the host back
+only at window ends, where the records are committed and termination observes and checks.
+Windows end at termination's boundaries and never cross an RNG refill, so the stream, the adapted
+values and the stopping iteration are the per-iteration loop's (``docs/design/02``, "Windows").
 
 Adaptation strategies are mixins cooperating through ``super()`` chains. Six of them:
 ``_init_hooks`` (read options), ``_init_state_hooks``, ``_preprocess_hooks``,
@@ -574,7 +574,7 @@ class BaseSampler(AdapterRunner):
         return _window_capable(type(self), self._fuse_adapters)
 
     def _window_ready(self) -> bool:
-        """Can the current state be carried through a window? The scan carries one signature, so a
+        """Can the current state be carried through a window? Its loop carries one signature, so a
         kernel whose transition changes the state's (none in the library; a Gibbs-only sampler's
         ``log_prob`` once went ``()`` -> ``(1,)``) takes single steps until it stops changing.
         Checked by one trace, until it first holds."""
@@ -585,31 +585,44 @@ class BaseSampler(AdapterRunner):
         return ok
 
     def _window(self):
-        """The compiled window: a ``lax.scan`` of ``window_size`` slots over the program body,
-        each slot taking its RNG draw from ``draws``, the first ``n`` (traced) live and the rest
-        passing the carry through untouched, so every window length --- warmup or sampling, cut
-        short by a boundary or a refill --- is one executable. Per slot it emits the record row
-        the per-iteration loop would have committed (:meth:`_window_row`)."""
+        """The compiled window: a ``lax.while_loop`` over the program body with a traced trip
+        count ``n``, iteration ``i`` taking its RNG draw from ``draws[i]`` and writing its record
+        row (:meth:`_window_row`) into row ``i`` of buffers ``window_size`` deep. Every window
+        length --- warmup or sampling, cut short by a boundary or a refill --- is one executable;
+        rows past ``n`` stay zero (padding the commit ignores).
+
+        Not a ``lax.scan`` with each slot masked by ``lax.cond(i < n, ...)``: that puts the kernel
+        --- its trajectory loops included --- inside a conditional, which on the GPU cost 24% per
+        gradient on parallel-tempered bci (an 8 MB state copied inside the loops) and nothing on
+        a single chain. The loop has no conditional around the kernel and runs at the plain
+        scan's speed (gpu_windows/PREDICTIONS.md, "Diagnostic read")."""
         if self._window_jit is None:
             body = self._program_body()
             width = self._window_size
 
             def window(state, astate, draws, n, adapting):
-                def live(args):
-                    st, a, d = args
+                def live(st, a, d):
                     raw, adapted, a2, recs = body(st._replace(rng_draw=d), a, adapting)
-                    return (adapted, a2), self._window_row(adapted, recs)
+                    return adapted, a2, self._window_row(adapted, recs)
 
-                def idle(args):
-                    st, a, _ = args
-                    row = jax.eval_shape(live, args)[1]
-                    return (st, a), jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), row)
+                first = jax.tree.map(lambda x: x[0], draws)
+                shapes = jax.eval_shape(live, state, astate, first)[2]
+                rows = jax.tree.map(lambda x: jnp.zeros((width,) + x.shape, x.dtype), shapes)
 
-                def slot(carry, xs):
-                    i, d = xs
-                    return jax.lax.cond(i < n, live, idle, (*carry, d))
+                def more(c):
+                    return c[0] < n
 
-                (st, a), rows = jax.lax.scan(slot, (state, astate), (jnp.arange(width), draws))
+                def step(c):
+                    i, st, a, rows = c
+                    d = jax.tree.map(lambda x: jax.lax.dynamic_index_in_dim(x, i, keepdims=False),
+                                     draws)
+                    st, a, row = live(st, a, d)
+                    rows = jax.tree.map(
+                        lambda buf, r: jax.lax.dynamic_update_index_in_dim(buf, r, i, 0), rows, row)
+                    return i + 1, st, a, rows
+
+                _, st, a, rows = jax.lax.while_loop(
+                    more, step, (jnp.zeros((), jnp.int32), state, astate, rows))
                 return st, a, rows
 
             self._window_jit = jax.jit(window)

@@ -138,31 +138,35 @@ calls in the same order), and `tests/test_loop_golden.py` pins the loop bitwise.
 Once every adapter is fused, nothing needs the host between two iterations except the record and
 termination's observation, so `warmup()` and `sample()` run **windows** (default
 `window_size=100`, a constructor / `spec.build` / `make_sampler` argument like `buffer_size`):
-one compiled call is a `lax.scan` of `window_size` slots over the program body (draw → kernel →
-fused adapters), each slot emitting the record row the per-iteration loop would have committed
+one compiled call is a `lax.while_loop` over the program body (draw → kernel → fused adapters)
+with a traced trip count, each iteration writing the record row the per-iteration loop would have
+committed into row `i` of buffers `window_size` deep
 (diagnostics, step size, adapter records, the retained draw / labels / score, the derived
 quantities' inputs, and `_window_rows`). The host is back only at window ends, where
 `_commit_window` appends the rows in order and the window-aware hooks (`_window_hooks`) observe.
 
-- **One executable.** A traced count of live slots masks the rest (they pass the carry through),
-  so a window cut short and the sampling phase (traced `adapting`) run the same compiled call;
-  `compile()` compiles it with no live slot. The per-iteration program is not compiled.
+- **One executable.** The trip count is traced, so a window cut short and the sampling phase
+  (traced `adapting`) run the same compiled call; `compile()` compiles it with a trip count of 0.
+  The per-iteration program is not compiled. *Not* a `lax.scan` of `window_size` slots each masked
+  by `lax.cond(i < n, ...)`, the first form: with the kernel's trajectory loops inside a
+  conditional, XLA:GPU copied parallel tempering's 8 MB state inside the loops, +24% per gradient
+  on PT bci (nothing on a single chain), and the scan compiled some adapters an ulp differently
+  from the per-iteration program.
 - **Exactly the per-iteration stream.** A window takes its draws from the RNG buffer
   (`RNGBuffer.take`) and never crosses a refill; it never runs past the next `_next_boundary`, so
   `should_stop()` is asked exactly where it could flip and warmup ends at the same iteration;
   `warmup(n)` twice continues. `window_size` is therefore a speed knob, not a stream parameter
-  (unlike `buffer_size`). Fixed-mass sampling, score mass, step size, Gibbs labels, derived
-  quantities (`lax.map` over the window), centering and PT with labels and the ladder are bitwise
-  the per-iteration loop on CPU (`tests/test_windows.py`). Some adapters' arithmetic compiles
-  differently inside the scan (the low-rank, shaped and learned-metric updates: an ulp, x64 1e-14,
-  at the first iteration), which NUTS then amplifies: those chains move once, as fusion did.
+  (unlike `buffer_size`). On the CPU the windowed loop is bitwise the per-iteration one on every
+  golden configuration --- every mass type, the learned and shaped metrics, Gibbs labels, derived
+  quantities (`lax.map` over the window), centering, PT with labels, the ladder and mixed blocks
+  (`tests/test_windows.py`).
 - **When the loop stays per-iteration.** `window_size=1`; an adapter in-chain (a legacy hook below
   it, or `fuse_adapters=False`); a `_preprocess_hooks` anywhere (the PT host loop); a legacy
   `_postprocess_hooks` without a window form; an undeclared `should_stop`; or a loop patched on the
   instance (`step`, `preprocess`, `postprocess`, `_preprocess_hooks`, `_postprocess_hooks`,
   `_kernel_jit` --- a capture or a recording hook must see every iteration). A kernel whose
-  transition changes the state's signature takes single steps until it stops changing (the scan
-  carries one).
+  transition changes the state's signature takes single steps until it stops changing (the
+  window's loop carries one).
 - **A window form for an observer.** A mixin whose legacy hook only *reads* the state (termination
   buffers `state.sample` and checks at its boundaries) adds `_window_rows(state)` (traced: the
   arrays it reads, stacked over the window) and `_window_hooks(rows, n)` (host: the same
