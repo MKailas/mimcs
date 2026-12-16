@@ -96,6 +96,7 @@ from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import ema_options, tree_ema
 from ._geometric import MAX_LOG_STEP, SpreadTracker, window_init, window_step
+from .._numerics import safe_norm
 
 log = get_logger(__name__)
 
@@ -163,11 +164,14 @@ def _make_kl_step(loss, block_dim: int):
             lambda leaf: leaf / _coords_served(leaf, bd), g)
         leaves = jax.tree_util.tree_leaves(g)
         per_coord = [leaf for leaf in leaves if not _is_shared(leaf, bd)]
-        row_sq = sum(jnp.sum(leaf.reshape(leaf.shape[0], -1) ** 2, axis=1)
-                     for leaf in per_coord) if per_coord else jnp.zeros(bd)
-        shared = [jnp.sqrt(jnp.sum(leaf ** 2))
-                  for leaf in leaves if _is_shared(leaf, bd)]
-        return g, jnp.sqrt(row_sq), shared
+        # Scaled norms (mimcs._numerics.safe_norm): a gradient ~ the squared whitened score sums
+        # to a fourth power, which overflowed float32 into an inf that the non-finite guard then
+        # *skipped*, where float64 clipped it.
+        rows = (safe_norm(jnp.concatenate([leaf.reshape(leaf.shape[0], -1) for leaf in per_coord],
+                                          axis=1), axis=1)
+                if per_coord else jnp.zeros(bd))
+        shared = [safe_norm(leaf) for leaf in leaves if _is_shared(leaf, bd)]
+        return g, rows, shared
     return jax.jit(step)
 
 

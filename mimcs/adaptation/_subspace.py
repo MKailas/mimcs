@@ -246,8 +246,11 @@ class JaxTracker:
     def _clip(self, log_clip, x, count):
         """``_NormClip.__call__``: ``(scale * x, new log threshold)``."""
         import jax.numpy as jnp
+        from .._numerics import safe_norm
         thr = jnp.exp(log_clip)
-        norm = jnp.sqrt(jnp.sum(x ** 2))
+        # A scaled norm: a plain one overflowed float32 at |x| ~ 1e19, and thr / inf silently
+        # zeroed the input.
+        norm = safe_norm(x)
         scale = jnp.minimum(1.0, thr / (norm + 1e-12))
         gain = (count + self.n0) ** (-self.kappa)
         log_clip = log_clip + gain * ((norm > thr).astype(x.dtype) - self.clip_frac)

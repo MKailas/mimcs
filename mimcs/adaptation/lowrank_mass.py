@@ -78,6 +78,7 @@ from ._ema import LogEMA, ema_options
 from ._subspace import JaxTracker, _NormClip, aux_gamma, make_tracker, tracker_kwargs
 from ._geometric import (MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker, window_init,
                          window_step)
+from .._numerics import log_bound, safe_norm, saturate, score_limit
 
 log = get_logger(__name__)
 
@@ -255,7 +256,8 @@ class _LowRankAdapter(Adapter):
         for kid, d, _, tracker in self.blocks:
             b = {"count": jnp.zeros((), jnp.int32), "mean_grad": jnp.zeros(d, float),
                  "mean_spread": jnp.zeros(d, float), "log_D": jnp.zeros(d, float),
-                 "log_clip": jnp.zeros((), float), "tracker": tracker.init()}
+                 "log_clip": jnp.zeros((), float), "tracker": tracker.init(),
+                 "bound": jnp.zeros((), jnp.int32)}
             if self.ema:
                 b["ema"], b["ema_set"] = jnp.zeros(d, float), jnp.zeros((), bool)
             a["blocks"][kid] = b
@@ -302,10 +304,15 @@ class _LowRankAdapter(Adapter):
                 u = s_raw - b["mean_spread"] if centre else s_raw
                 if centre:
                     b["mean_spread"] = b["mean_spread"] + lr * (s_raw - b["mean_spread"])
-            # Diagonal D: log-mass SGD with one whole-block norm clip.
-            D = jnp.exp(b["log_D"])
-            grad = 0.5 * ((1.0 if u is None else D * u ** 2 / self.c) - g_c ** 2 / D)
-            gnorm = jnp.sqrt(jnp.sum(grad ** 2))
+            # Diagonal D: log-mass SGD with one whole-block norm clip. Squares of the D-whitened
+            # score / spread, saturated, and a scaled norm (mimcs._numerics): the gradient is a
+            # square, so its plain norm is a fourth power of the whitened score.
+            log_D = b["log_D"]
+            H = score_limit(log_D.dtype)
+            h = saturate(g_c * jnp.exp(-0.5 * log_D), H)
+            barrier = 1.0 if u is None else saturate(u * jnp.exp(0.5 * log_D), H) ** 2 / self.c
+            grad = 0.5 * (barrier - h ** 2)
+            gnorm = safe_norm(grad)
             thr = jnp.exp(b["log_clip"])
             scale = jnp.minimum(1.0, thr / (gnorm + 1e-12))
             b["log_clip"] = b["log_clip"] + lr * ((gnorm > thr).astype(thr.dtype)
@@ -314,19 +321,25 @@ class _LowRankAdapter(Adapter):
             if u is not None:                                     # trust region (_geometric)
                 rec[f"{kid}/capped"] = jnp.any(jnp.abs(step) > MAX_LOG_STEP)
                 step = jnp.clip(step, -MAX_LOG_STEP, MAX_LOG_STEP)
-            b["log_D"] = b["log_D"] - step
-            D = jnp.exp(b["log_D"])
+            # log D held to +-B (mimcs._numerics.log_bound), each clamping step counted
+            lim = log_bound(log_D.dtype)
+            new_log_D = log_D - step
+            b["log_D"] = jnp.clip(new_log_D, -lim, lim)
+            b["bound"] = b["bound"] + jnp.any(b["log_D"] != new_log_D).astype(jnp.int32)
+            log_D = b["log_D"]
             if self.ema:                                          # EMA of D in log space
-                x = jnp.log(D)
-                b["ema"] = jnp.where(b["ema_set"], b["ema"] + lr * (x - b["ema"]), x)
+                b["ema"] = jnp.where(b["ema_set"], b["ema"] + lr * (log_D - b["ema"]), log_D)
                 b["ema_set"] = jnp.ones((), bool)
                 if self.ema_warmup:
-                    D = jnp.exp(b["ema"])                          # the EMA drives warmup
-            # Rank-J part, after the diagonal burn-in: the tracker on the whitened score.
-            aux = None if u is None else jnp.sqrt(D / self.c) * u
+                    log_D = b["ema"]                               # the EMA drives warmup
+            D = jnp.exp(log_D)
+            # Rank-J part, after the diagonal burn-in: the tracker on the whitened score (whitened
+            # in log space; D itself is what the kinetic gets).
+            aux = None if u is None else saturate(u * jnp.exp(0.5 * log_D) / np.sqrt(self.c), H)
+            x_w = saturate(g_c * jnp.exp(-0.5 * log_D), H)
             b["tracker"] = jax.lax.cond(
                 count > self.min_samples,
-                lambda s: tracker.step(s, g_c / jnp.sqrt(D), lr, count, aux),
+                lambda s: tracker.step(s, x_w, lr, count, aux),
                 lambda s: s, b["tracker"])
             new[kid] = self._pack(tracker, b["tracker"], D)
             blocks[kid] = b
@@ -452,6 +465,15 @@ class LowRankAdaptation:
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("lowrank")
+        bound = {} if a is None else {kid: int(b["bound"]) for kid, b in a["blocks"].items()
+                                      if int(b["bound"])}
+        if bound:
+            log.warning(
+                "low-rank mass: log D reached the precision's bound (+-%.1f nats) and was clamped "
+                "on %d step(s) (per block: %s). The scores exceeded what the kinetic can "
+                "represent; float64 (jax_enable_x64) holds them.",
+                log_bound(jnp.zeros((), float).dtype), sum(bound.values()), bound)
         if self._lr_blocks:
             log.debug("low-rank mass of block(s) %s: frozen for sampling with the %s diagonal and "
                       "the final eigenvectors", sorted(self._lr_blocks),

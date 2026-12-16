@@ -40,6 +40,7 @@ import numpy as np
 
 from .._logging import get_logger
 from ..samplers.adapters import Adapter, adapter_mixin
+from .._numerics import log_bound, safe_norm, saturate, score_limit
 from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import ema_options
 from .score_mass import _BlockView
@@ -63,7 +64,8 @@ class _RelativisticMassAdapter(Adapter):
         k = self.kinetic
         log_mass = jnp.log(jnp.asarray(state.ham_params[k.id], float))
         a = {"count": jnp.zeros((), jnp.int32), "log_mass": log_mass,
-             "log_clip": jnp.asarray(math.log(log_mass.shape[0]), float)}   # init: log d
+             "log_clip": jnp.asarray(math.log(log_mass.shape[0]), float),   # init: log d
+             "bound": jnp.zeros((), jnp.int32)}
         if self.ema:
             a["ema"] = jnp.zeros_like(log_mass)
             a["ema_set"] = jnp.zeros((), bool)
@@ -73,17 +75,24 @@ class _RelativisticMassAdapter(Adapter):
         k = self.kinetic
         nu = k.particle_dim
         score = k._gather(sum(state.potential_grads.values()))
-        s = k.particle_grad_sq(score)                                  # |g_i|^2 per particle
         count = a["count"] + 1
         lr = (count + self.n0) ** (-self.kappa)
-        m = jnp.exp(a["log_mass"])
-        grad = 0.5 * (nu - s / m)                                      # dL/dtheta per particle
-        gnorm = jnp.sqrt(jnp.sum(grad ** 2))
+        # |g_i|^2 / m_i as the square of the mass-whitened particle norm, saturated, and a scaled
+        # clip norm (mimcs._numerics): the gradient is a square, its plain norm a fourth power.
+        g_norm = safe_norm(score.reshape(k.shape), axis=k.inner_axes).reshape(-1)
+        h = saturate(g_norm * jnp.exp(-0.5 * a["log_mass"]), score_limit(score.dtype))
+        grad = 0.5 * (nu - h ** 2)                                     # dL/dtheta per particle
+        gnorm = safe_norm(grad)
         thr = jnp.exp(a["log_clip"])
         scale = jnp.minimum(1.0, thr / (gnorm + 1e-12))
         exceeded = (gnorm > thr).astype(thr.dtype)
+        # log m held to +-B/2 (the kinetic squares m itself), each clamping step counted
+        lim = 0.5 * log_bound(score.dtype)
+        stepped = a["log_mass"] - lr * scale * grad
+        log_mass = jnp.clip(stepped, -lim, lim)
         a = dict(a, count=count, log_clip=a["log_clip"] + lr * (exceeded - self.clip_frac),
-                 log_mass=a["log_mass"] - lr * scale * grad)
+                 log_mass=log_mass,
+                 bound=a["bound"] + jnp.any(log_mass != stepped).astype(jnp.int32))
         m = jnp.exp(a["log_mass"])
         if self.ema:                           # fold the raw iterate into the EMA (log space)
             lm = jnp.log(m)
@@ -161,6 +170,12 @@ class RelativisticMassAdaptation:
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("relativistic_mass")
+        if a is not None and int(a["bound"]):
+            log.warning("relativistic mass: log m reached the precision's bound (+-%.1f nats) and "
+                        "was clamped on %d of %d step(s); the scores exceeded what the kinetic "
+                        "can represent.", 0.5 * log_bound(jnp.zeros((), float).dtype),
+                        int(a["bound"]), self._rm_count)
         if self._rm_ema_on and self._rm_count:
             log.debug("froze the EMA relativistic mass of block %r after %d update(s)",
                       self._rel_kinetic().id, self._rm_count)

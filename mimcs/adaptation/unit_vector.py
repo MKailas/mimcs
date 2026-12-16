@@ -100,16 +100,19 @@ def _geodesic_step(pole, target, frac):
     through the two. ``frac = 0`` stays put and ``frac = 1`` lands on ``target``.
     """
     cos_theta = jnp.clip(jnp.sum(pole * target, axis=-1, keepdims=True), -1.0, 1.0)
-    theta = jnp.arccos(cos_theta)
     tangent = target - cos_theta * pole                          # norm = sin(theta)
     sin_theta = jnp.linalg.norm(tangent, axis=-1, keepdims=True)
+    # atan2, not arccos(cos): arccos loses ~sqrt(eps) near coincident points (3e-4 rad in
+    # float32), atan2 of the pair is accurate to eps everywhere.
+    theta = jnp.arctan2(sin_theta, cos_theta)
+    tiny = jnp.finfo(sin_theta.dtype).eps
     # The geodesic *direction* is undefined where sin(theta) = 0. Two ways that happens, both
     # harmless: the points coincide, where the step is zero regardless; or they are antipodal,
     # where every direction is a geodesic, so any choice is as good as another. Falling back to
     # a zero tangent leaves ``cos(frac * pi) * pole``, i.e. the pole unmoved -- the gain never
     # reaches 1/2, so that cosine never turns negative and flips it.
-    safe = jnp.where(sin_theta > 1e-6, sin_theta, 1.0)
-    direction = jnp.where(sin_theta > 1e-6, tangent / safe, 0.0)
+    safe = jnp.where(sin_theta > tiny, sin_theta, 1.0)
+    direction = jnp.where(sin_theta > tiny, tangent / safe, 0.0)
     stepped = jnp.cos(frac * theta) * pole + jnp.sin(frac * theta) * direction
     return stepped / jnp.linalg.norm(stepped, axis=-1, keepdims=True)
 

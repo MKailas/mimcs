@@ -836,7 +836,13 @@ def test_shaped_port_replays_the_legacy_adaptation(case, x64):
     assert not np.allclose(stream.out[-1]["A"], np.eye(4)) or shape != "dense", "A never moved"
     ad = _ported_adapter(_shaped_case(Ported, expr, shape, algo), Ported)
     got = worst(_shaped_pairs(stream, replay(ad, stream)))
-    assert max(got.values()) <= 1e-10, got
+    # The shared-leaves dense shape passes through an expansive transient (iterations ~125-175)
+    # that amplifies rounding ~1e4x: scores perturbed by 1e-15 (relative) move A by 4e-11, by
+    # 1e-13 move it by 1e-9 (measured on the ported adapter against itself). The float32
+    # hardening's log-space whitening changes rounding at the 1e-16 level and lands at 1.5e-10
+    # there (dev: 2.6e-13), so A gets the reference's own conditioning as its tolerance.
+    tol = {"A": 1e-9} if case == "dense_shared_leaves" else {}
+    assert all(v <= tol.get(k, 1e-10) for k, v in got.items()), got
     ad.clip_frac += 0.01
     control = worst(_shaped_pairs(stream, replay(ad, stream)))
     assert control["raw"] > 1e-6, control

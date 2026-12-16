@@ -245,6 +245,11 @@ class LadderAdaptation:
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
         if self._ladder_adapt:
+            betas = np.asarray(self.betas)
             log.info("ladder adaptation ended after %d update(s): betas %s",
-                     self._ladder_count,
-                     np.array2string(np.asarray(self.betas), precision=4))
+                     self._ladder_count, np.array2string(betas, precision=4))
+            # Not clamped, reported: a free ladder whose log-gaps ran past e^88 (float32)
+            # overflows to beta = 0, a rung at the bare prior.
+            if not (np.all(np.isfinite(betas)) and np.all(betas > 0)):
+                log.warning("ladder adaptation ran away: the inverse temperatures %s are not all "
+                            "finite and positive", np.array2string(betas, precision=4))

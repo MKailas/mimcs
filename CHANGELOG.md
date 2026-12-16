@@ -66,6 +66,18 @@
   copies inside the trajectory loops) and is replaced. A legacy hook, an in-chain adapter or a
   patched loop keeps the per-iteration loop. Termination gained a window
   form (`_window_rows`, `_window_hooks`).
+- **Float32 adaptation hardened** (`mimcs/_numerics.py`; doc 02, "Float32 numerics"). Adapting in
+  float32 since the port, a whitened score of 1e10 stalled every dense, low-rank, learned and
+  relativistic step (an overflowing clip norm zeroed it, or the non-finite guard skipped it), and
+  1e20 made the diagonal and dense steps `nan` (33 of 35 stress cases, `test_f32_hardening.py`).
+  Scores now enter squared only whitened in log space, saturated at `finfo.max^(1/4) / 2`, with
+  scaled clip norms; score-driven log masses are clamped at `log(finfo.max) - 8` (80.7 nats in
+  float32) and covariance masses floored at its negative, each bind counted and warned at warmup
+  end; a runaway ladder or centering scale is reported, not clamped. The dense multiplicative step
+  works from `chol(M)` (triangular solves); the softness quantile ignores eigenvalues below the
+  eigensolver's resolution; the unit-vector geodesic uses `atan2`. Exact up to rounding in float64
+  (the x64 port oracles hold, one shaped case at its own measured conditioning); the loop goldens
+  are regenerated.
 
 ## v0.1.24
 

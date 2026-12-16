@@ -124,18 +124,26 @@ def test_score_mass_centering_captures_the_transient():
     """Early on, a chain far from a distant mode has a systematic downhill score. Mean estimation
     (on by default) captures it in a running ``mean_grad``, so the mass fits the score *covariance*
     rather than its transient-inflated second moment. Here we check the transient is captured and
-    the centred mass stays near the true unit precision (the mass matrix on cov = I)."""
+    the centred mass stays near the true unit precision (the mass matrix on cov = I).
+
+    Over 8 seeds (medians): after 60 iterations each statistic is a single short chain's, and per
+    seed the two hold on only ~2/3 of seeds (64 seeds: 64% float32 hardening, 70% before it, Mann-
+    Whitney p >= 0.28 on every statistic), so one pinned seed flipped with the rounding."""
     prob = correlated_gaussian(mean=[10.0, 10.0], cov=[[1.0, 0.0], [0.0, 1.0]])
-    on = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score")(prob.model, seed=0)
-    on.warmup(60)
+    grads, masses = [], []
+    for seed in range(8):
+        on = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score")(prob.model, seed=seed)
+        on.warmup(60)
+        blk = on._sm_blocks["T"]
+        grads.append(np.abs(blk.mean_grad).max())
+        masses.append(np.abs(np.exp(blk.log_mass) - 1.0).max())
     off = hmc(n_leapfrog=20, step_size=0.5, mass_adapt="score",
               score_mass_center_grad=False)(prob.model, seed=0)
     off.warmup(60)
 
-    on_blk, off_blk = on._sm_blocks["T"], off._sm_blocks["T"]
-    assert np.abs(on_blk.mean_grad).max() > 0.1        # centring captures the transient offset
-    assert np.all(off_blk.mean_grad == 0.0)            # toggled off -> never updated
-    assert np.all(np.abs(np.exp(on_blk.log_mass) - 1.0) < 0.5)   # centred mass ~ true unit precision
+    assert np.median(grads) > 0.1, grads                # centring captures the transient offset
+    assert np.all(off._sm_blocks["T"].mean_grad == 0.0)  # toggled off -> never updated
+    assert np.median(masses) < 0.5, masses              # centred mass ~ true unit precision
 
 
 def test_score_mass_samples_gaussian(artifacts_dir):

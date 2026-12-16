@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from .._logging import get_logger
 from ..samplers.adapters import Adapter, adapter_mixin
@@ -153,6 +154,24 @@ class _CenteringBase:
     def _center_estimate(self, key):
         a = self.adaptation_state("centering")
         return None if a is None else a["est"][key]
+
+    def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
+        super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("centering")
+        if a is None or not self._center_params:
+            return
+        # A runaway estimate is not clamped: it is reported. An overflowed scale (exp(log MAD)
+        # past e^88 in float32) standardizes every coordinate to (z - mu) / inf = 0, a chart that
+        # collapses silently.
+        mu, sigma = (np.asarray(x) for x in self._center_location_scale(a["est"],
+                                                                         self._center_floor))
+        bad = [self.model.parameters[i].name for i, lo, hi in self._center_params
+               if not (np.all(np.isfinite(mu[lo:hi])) and np.all(np.isfinite(sigma[lo:hi]))
+                       and np.all(sigma[lo:hi] > 0))]
+        if bad:
+            log.warning("centering (%s): the location/scale estimate of %s is not finite and "
+                        "positive after %d update(s); the adaptation ran away and the chart is "
+                        "degenerate.", self._estimator_name, bad, self._center_count)
 
 
 class CenteringAdaptation(_CenteringBase):

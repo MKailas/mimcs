@@ -121,6 +121,7 @@ from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0
 from ._ema import LogEMA, ema_options
 from ._geometric import MAX_LOG_STEP, SPREAD_CONSTANT, SpreadTracker, window_init, window_step
+from .._numerics import log_bound, safe_norm, saturate, saturate_norm, score_limit
 
 log = get_logger(__name__)
 
@@ -417,12 +418,15 @@ class _ScoreMassAdapter(Adapter):
         return a
 
     def block_init(self, mode, d):
-        """One block's initial state (``_ScoreBlock.__init__``): ``K = S = I`` or ``log M = 0``,
-        the threshold at ``log 1``. Also the shaped metric's dense shape ``A``."""
-        b = {"mean_grad": jnp.zeros(d, float), "mean_spread": jnp.zeros(d, float)}
+        """One block's initial state (``_ScoreBlock.__init__``): ``K = I`` or ``log M = 0``, the
+        threshold at ``log 1``, and a count of the steps the log-mass bound clamped
+        (:func:`mimcs._numerics.log_bound`). Also the shaped metric's dense shape
+        ``A``."""
+        b = {"mean_grad": jnp.zeros(d, float), "mean_spread": jnp.zeros(d, float),
+             "bound": jnp.zeros((), jnp.int32)}
         if mode == "dense":
-            b.update(K=jnp.eye(d, dtype=float), S=jnp.eye(d, dtype=float),
-                     K_logdiag=jnp.zeros(d, float), log_clip=jnp.zeros((), float))
+            b.update(K=jnp.eye(d, dtype=float), K_logdiag=jnp.zeros(d, float),
+                     log_clip=jnp.zeros((), float))
         else:
             b.update(log_mass=jnp.zeros(d, float), log_clip=jnp.zeros(d, float))
         if self.ema:
@@ -517,40 +521,73 @@ class _ScoreMassAdapter(Adapter):
         return b, written, capped, stats, b["log_clip"]
 
     def _diagonal(self, b, centred, u, lr, clip_lr):
-        M = jnp.exp(b["log_mass"])
-        # dL/dtheta, theta = log M: the log det's "1", or the geometric spread term M u^2 / c.
-        barrier = 1.0 if u is None else M * u ** 2 / self.c
-        grad = 0.5 * (barrier - centred ** 2 / M)
+        log_mass = b["log_mass"]
+        H = score_limit(log_mass.dtype)
+        # dL/dtheta, theta = log M: the log det's "1", or the geometric spread term M u^2 / c ---
+        # each square formed from the mass-whitened score / spread, saturated at H (_numerics):
+        # g^2 / M overflows in float32 from |g| ~ 1e19, where the whitened form only binds a
+        # step the clip has already cut.
+        h = saturate(centred * jnp.exp(-0.5 * log_mass), H)
+        barrier = 1.0 if u is None else saturate(u * jnp.exp(0.5 * log_mass), H) ** 2 / self.c
+        grad = 0.5 * (barrier - h ** 2)
         scale, b["log_clip"], stats = self._clip(b["log_clip"], jnp.abs(grad), clip_lr)
         step = lr * scale * grad
         capped = None
         if u is not None:                                        # trust region (_geometric)
             capped = jnp.any(jnp.abs(step) > MAX_LOG_STEP)
             step = jnp.clip(step, -MAX_LOG_STEP, MAX_LOG_STEP)
-        b["log_mass"] = b["log_mass"] - step
+        b["log_mass"] = self._bound(b, log_mass - step, log_bound(log_mass.dtype))
         return jnp.exp(-b["log_mass"]), capped, stats
+
+    @staticmethod
+    def _bound(b, log_value, limit):
+        """``log_value`` clamped to ``+-limit``, each clamping step counted in ``b["bound"]``."""
+        clamped = jnp.clip(log_value, -limit, limit)
+        b["bound"] = b["bound"] + jnp.any(clamped != log_value).astype(jnp.int32)
+        return clamped
+
+    @staticmethod
+    def _whitened_solve(K, centred):
+        """``w = K^{-1} s`` for the score ``s`` rescaled, if need be, so that ``|w| <= H``
+        (``mimcs._numerics.score_limit``): solved at unit scale and scaled back, so neither the solve
+        nor the rescale overflows. The dense steps are homogeneous in ``s`` once the clip binds, so
+        the rescale leaves their direction, and the clipped step, unchanged."""
+        H = score_limit(K.dtype)
+        c = jnp.max(jnp.abs(centred))
+        c_safe = jnp.where(c > 0, c, 1.0)
+        w1 = _solve_triangular_j(K, centred / c_safe, lower=True)
+        n1 = safe_norm(w1)
+        r = jnp.minimum(c, H / jnp.where(n1 > 0, n1, 1.0))
+        return w1 * r
 
     def _dense_cholesky(self, b, centred, lr, clip_lr):
         K = b["K"]
-        w = _solve_triangular_j(K, centred, lower=True)          # w = K^{-1} s
+        w = self._whitened_solve(K, centred)                     # w = K^{-1} s (saturated)
         a_ = _solve_triangular_j(K.T, w, lower=False)            # a = K^{-T} w = M^{-1} s
         outer = jnp.outer(a_, w)
         g_off = -jnp.tril(outer, -1)
         g_ell = 1.0 - jnp.diag(K) * jnp.diag(outer)
-        gnorm = jnp.sqrt(jnp.sum(g_off ** 2) + jnp.sum(g_ell ** 2))
+        gnorm = safe_norm(jnp.concatenate([g_off.ravel(), g_ell]))   # entries ~ |w|^2
         scale, b["log_clip"], stats = self._clip(b["log_clip"], gnorm, clip_lr)
-        b["K_logdiag"] = b["K_logdiag"] - lr * scale * g_ell
+        b["K_logdiag"] = self._bound(b, b["K_logdiag"] - lr * scale * g_ell,
+                                     0.5 * log_bound(K.dtype))
         K = jnp.tril(K, -1) - lr * scale * g_off
         K = K + jnp.diag(jnp.exp(b["K_logdiag"]))               # its diagonal was 0
         b["K"] = K
         return _inverse_factor_j(K), stats
 
     def _dense_multiplicative(self, b, centred, u, lr, clip_lr):
-        S = b["S"]
-        d = S.shape[0]
-        w = jnp.linalg.solve(S, centred)
+        # The step is taken from K = chol(M), not from the factor S it produced: the step is
+        # invariant under S -> S Q (Q orthogonal: w, v -> Q^T w, Q^T v and S expm(-t X / 4) ->
+        # S expm(-t X / 4) Q), so M is unchanged in exact arithmetic, and K allows triangular
+        # solves where S needed a general one (on a factor that reached cond 1e11).
+        K = b["K"]
+        d = K.shape[0]
+        H = score_limit(K.dtype)
+        w = self._whitened_solve(K, centred)                     # w = K^{-1} s (saturated)
         alpha = 1.0 if u is None else 0.0
-        v = jnp.zeros(d, S.dtype) if u is None else S.T @ u / np.sqrt(self.c)
+        v = (jnp.zeros(d, K.dtype) if u is None
+             else saturate_norm(K.T @ u / np.sqrt(self.c), H))
         if d <= 2:
             lam, E = jnp.linalg.eigh(jnp.outer(v, v) - jnp.outer(w, w))
         else:
@@ -559,18 +596,25 @@ class _ScoreMassAdapter(Adapter):
             lam, U = jnp.linalg.eigh(jnp.outer(bv, bv) - jnp.outer(bw, bw))
             E = B @ U
         n_lam = lam.shape[0]
-        norm2 = jnp.sum((alpha + lam) ** 2) + alpha ** 2 * (d - n_lam)
-        scale, b["log_clip"], stats = self._clip(b["log_clip"], 0.5 * jnp.sqrt(norm2), clip_lr)
+        # |X|_F over X's eigenvalues: alpha + lam on span(E), alpha on the rest. lam ~ |w|^2, so
+        # a plain sum of squares is a fourth power of the whitened score.
+        mu = jnp.concatenate([alpha + lam, jnp.full((d - n_lam,), alpha, lam.dtype)])
+        scale, b["log_clip"], stats = self._clip(b["log_clip"], 0.5 * safe_norm(mu), clip_lr)
         t = 0.25 * lr * scale
         mu_max = jnp.max(jnp.abs(alpha + lam))
         if d > n_lam:
             mu_max = jnp.maximum(mu_max, abs(alpha))
         capped = 2.0 * t * mu_max > MAX_LOG_STEP
         t = jnp.where(capped, MAX_LOG_STEP / (2.0 * mu_max), t)
-        SE = S @ E
-        S = jnp.exp(-t * alpha) * (S + (SE * (jnp.exp(-t * lam) - 1.0)) @ E.T)
-        b["S"] = S
-        b["K"] = _lower_factor_j(S)
+        KE = K @ E
+        S = jnp.exp(-t * alpha) * (K + (KE * (jnp.exp(-t * lam) - 1.0)) @ E.T)
+        K = _lower_factor_j(S)
+        # The factor's diagonal (positive) held to e^(+-B/2), as the Cholesky step's log diagonal.
+        lim = 0.5 * log_bound(K.dtype)
+        diag = jnp.diag(K)
+        held = jnp.clip(diag, np.exp(-lim), np.exp(lim))
+        b["bound"] = b["bound"] + jnp.any(held != diag).astype(jnp.int32)
+        b["K"] = K + jnp.diag(held - diag)
         return _inverse_factor_j(b["K"]), capped, stats
 
     def _frozen(self, mode, avg):
@@ -609,9 +653,12 @@ class _BlockView:
 
     def __init__(self, mode, b, rec, kid):
         self.mode = mode
-        for k in ("log_mass", "K", "S", "K_logdiag", "mean_grad", "mean_spread", "log_clip"):
+        for k in ("log_mass", "K", "K_logdiag", "mean_grad", "mean_spread", "log_clip"):
             if k in b:
                 setattr(self, k, np.asarray(b[k]))
+        if "K" in b:                    # the multiplicative step's factor: K itself (M = K K^T)
+            self.S = self.K
+        self.bound = int(b["bound"])    # steps the log-mass bound clamped (_numerics.log_bound)
         stats = rec.get(f"{kid}/clip")
         self.log_clip_stats = [] if stats is None else [tuple(map(float, r)) for r in stats]
         hist = rec.get(f"{kid}/clip_history")
@@ -717,6 +764,16 @@ class ScoreMassAdaptation:
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("score_mass")
+        bound = {} if a is None else {kid: int(b["bound"]) for kid, b in a["blocks"].items()
+                                      if int(b["bound"])}
+        if bound:
+            log.warning(
+                "score mass: the log mass reached the precision's bound (+-%.1f nats) and was "
+                "clamped on %s step(s) of %d (per block: %s). The scores exceeded what the "
+                "kinetic can represent; float64 (jax_enable_x64) holds them.",
+                log_bound(jnp.zeros((), float).dtype),
+                sum(bound.values()), self._sm_count, bound)
         if self._sm_count:
             log.debug("score mass after %d update(s); %s", self._sm_count,
                       "its EMA is frozen for sampling" if self._sm_ema
