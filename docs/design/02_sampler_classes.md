@@ -183,6 +183,42 @@ float32 unless x64 --- where the legacy NumPy ran float64 throughout. Measured o
 are bitwise equal, and so is the kernel inside the program against `_kernel_jit` alone
 (`tests/test_adapters.py`).
 
+**Float32 numerics** (`mimcs/_numerics.py`; the float32 hardening round, 2026-12). Adapting in
+float32 broke where the adaptations square scores: a far-from-mode transient's scores reach
+1e9 (kilpisjarvi) and more, and on unmodified code a whitened score of 1e10 already stalled
+every dense, low-rank, learned and relativistic step (an overflowing clip norm zeroed it, or the
+non-finite guard skipped it), while 1e20 turned the diagonal and dense steps into `nan`
+(`tests/test_f32_hardening.py`: 33 of its 35 stress cases fail on the control). Conventions, all from the dtype,
+so float64 is untouched wherever nothing binds:
+
+- **Whitened forms in log space.** A score enters squared only as `g exp(-log M / 2)`, a spread as
+  `u exp(log M / 2)`; never `g**2 / M` or `exp(log D)` in a quotient (the shaped spread's
+  `sqrt((D_new + D_old) / 2)` is a log-sum-exp).
+- **Saturation at `H = finfo.max^(1/4) / 2`** (2.1e9 in float32) of a whitened score or spread
+  (`saturate`; per vector for the dense steps, whose step is homogeneous in the score; inside the
+  learned losses `saturated_square` substitutes a constant, so value and gradient are bitwise the
+  unsaturated ones below `H`). Every adaptive clip binds long before, so only inf/nan is removed.
+- **Scaled norms** (`safe_norm`) for every clip norm, and the dense multiplicative step's
+  eigenvalue norm (a fourth power of the whitened score).
+- **Score-driven masses are clamped at `B = log(finfo.max) - 8`** (80.7 nats in float32) --- a
+  diagonal / low-rank `log M`, a dense factor's log diagonal at `B / 2`, a relativistic `log m` at
+  `B / 2` --- counted and reported with a WARNING at warmup end: the kinetic's momentum is
+  `z sqrt(M)` and its energy squares it, so `p^2` overflows from `log M ~ 88.7 - 2 log|z|`. (Half
+  that, 44, bound on every float32 seed of the stiff kilpisjarvi transient, whose float64 log mass
+  peaks at 46--49.) **A covariance mass is floored at `e^-B`** (a dense
+  factor's diagonal at `e^(-B/2)`): a stuck coordinate decays it toward an infinite mass, and the
+  floor also keeps the rank-one update's division finite (a refactorisation is not needed: a factor
+  drifted by rounding is still a valid positive-definite one).
+- **Runaways are not clamped**: a free ladder past `e^88` (beta 0) or a robust-centering scale that
+  overflows is reported at warmup end, since such an adaptation has already failed.
+- The dense multiplicative step works from `K = chol(M)` with triangular solves, not from the
+  factor `S` it produced (the step is invariant under `S -> S Q`).
+- **Left as they are, deliberately:** `chol(M^{-1})` as a QR of `K^{-1}` loses `cond(K)` (useless
+  in float32 from ~1e6), but `L L^T` is always a valid mass, so it costs efficiency, never
+  correctness; the discrete Hastings term's ulp noise and the float32 `pow` in the Robbins--Monro
+  gain (~2e-7 low) have no exact rewrite and sit below float32's own noise; the held basis's
+  eigh / QR resolution is float32's.
+
 ### The mixins that exist
 
 Grouped by what they write. Within a group the entries are usually **alternatives**, not additions

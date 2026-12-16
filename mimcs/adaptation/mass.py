@@ -45,6 +45,7 @@ from ..samplers.adapters import Adapter, adapter_mixin
 from ._stochastic import DEFAULT_KAPPA, DEFAULT_N0
 from ._cholesky import chol_update
 from ._ema import ema_options
+from .._numerics import log_bound
 from .score_mass import _BlockView, _from_log_j, _to_log_j
 
 log = get_logger(__name__)
@@ -78,7 +79,8 @@ class _CovMassAdapter(Adapter):
             # The statistic starts at the kinetic's identity mass (var = 1 / L = I), which the
             # decreasing gain washes out -- and keeps a dense factor non-singular.
             stat = jnp.asarray(k.initial_mass_params(dim), float)
-            b = {"mean": jnp.zeros((k._size(dim),), float), "stat": stat}
+            b = {"mean": jnp.zeros((k._size(dim),), float), "stat": stat,
+                 "floored": jnp.zeros((), jnp.int32)}
             if self.ema:
                 b["ema"] = jnp.zeros_like(stat)
                 b["ema_set"] = jnp.zeros((), bool)
@@ -97,10 +99,24 @@ class _CovMassAdapter(Adapter):
             b = dict(a["blocks"][kid])
             delta = k._gather(x) - b["mean"]
             b["mean"] = b["mean"] + gain * delta
+            # Floored (mimcs._numerics.log_bound): a coordinate that stops moving decays its
+            # variance geometrically toward 0, an infinite mass. The floor e^-B (the Cholesky
+            # diagonal at e^(-B/2)) keeps it inside what the kinetic can hold, and keeps the
+            # rank-one update's division by that diagonal finite. A refactorisation is not needed:
+            # a factor drifted by rounding is still a valid positive-definite one.
+            B = log_bound(b["stat"].dtype)
             if mode == "dense":
-                b["stat"] = _dense_update_j(b["stat"], delta, gain)
+                L = _dense_update_j(b["stat"], delta, gain)
+                diag = jnp.diag(L)
+                held = jnp.maximum(diag, np.exp(-0.5 * B))
+                stat = L + jnp.diag(held - diag)
+                floored = jnp.any(held != diag)
             else:
-                b["stat"] = b["stat"] + gain * (delta ** 2 - b["stat"])
+                var = b["stat"] + gain * (delta ** 2 - b["stat"])
+                stat = jnp.maximum(var, np.exp(-B))
+                floored = jnp.any(stat != var)
+            b["stat"] = stat
+            b["floored"] = b["floored"] + floored.astype(jnp.int32)
             written = b["stat"]
             if self.ema:                       # fold each written iterate into its EMA
                 xl = _to_log_j(b["stat"], mode == "dense")
@@ -183,6 +199,13 @@ class MassMatrixAdaptation:
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
+        a = self.adaptation_state("covariance_mass")
+        floored = {} if a is None else {kid: int(b["floored"]) for kid, b in a["blocks"].items()
+                                        if int(b["floored"])}
+        if floored:
+            log.warning("covariance mass: a variance reached the floor e^-%.1f on %d step(s) (per "
+                        "block: %s) --- a coordinate that stopped moving.",
+                        log_bound(jnp.zeros((), float).dtype), sum(floored.values()), floored)
         if self._mm_ema and self._mm_ema_avg:
             log.debug("froze the EMA mass of block(s) %s after %d update(s)",
                       sorted(self._mm_ema_avg), self._mm_count)

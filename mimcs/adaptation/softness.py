@@ -74,7 +74,14 @@ class _SoftnessAdapter(Adapter):
         for k in self.blocks:
             metric, b = k.metric, a["blocks"][k.id]
             lam = k.spectrum(state.coordinate, ctx)
-            pos = jnp.isfinite(lam) & (lam > 0)
+            # "Positive" above the eigensolver's resolution, n eps max|lam| (the standard
+            # numerical-rank tolerance): in float32 an eigenvalue below ~1e-7 |H| is rounding
+            # noise of either sign, and on a spectrum spanning more than that it used to enter the
+            # positive set and could become the quantile.
+            finite = jnp.isfinite(lam)
+            tol = (lam.shape[0] * jnp.finfo(lam.dtype).eps
+                   * jnp.max(jnp.where(finite, jnp.abs(lam), 0.0)))
+            pos = finite & (lam > tol)
             n_pos = jnp.sum(pos)
             first = jnp.log(jnp.nanquantile(jnp.where(pos, lam, jnp.nan),
                                             metric.softness_quantile))

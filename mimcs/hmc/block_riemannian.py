@@ -38,6 +38,7 @@ import jax.numpy as jnp
 import jax.scipy.linalg
 from jax import Array
 
+from .._numerics import saturated_square
 from ..rng import DrawComponent
 from .hamiltonians import KineticHamiltonian
 from .metric_encode import encode_discrete, encoded_width
@@ -223,8 +224,8 @@ def _geometric_log_loss(log_q, log_new, log_old, g, u, c):
     ``inf``, the non-finite guard skipped every step, and the metric never moved. The exponents are
     therefore bounded by :func:`_bounded`."""
     log_q, log_new, log_old = _bounded(log_q), _bounded(log_new), _bounded(log_old)
-    score = (g * jnp.exp(-0.5 * log_q)) ** 2
-    spread = 0.5 * ((u * jnp.exp(0.5 * log_new)) ** 2 + (u * jnp.exp(0.5 * log_old)) ** 2) / c
+    score = saturated_square(g, -0.5 * log_q)
+    spread = 0.5 * (saturated_square(u, 0.5 * log_new) + saturated_square(u, 0.5 * log_old)) / c
     return 0.5 * jnp.sum(score + spread)
 
 
@@ -271,10 +272,13 @@ class LearnedDiagonalBlock(_DiagBlock):
         quantity ``E[g_i^2 | q_{-i}, z]`` rather than its average over ``z`` (doc 14).
 
         Evaluated in log space, ``1/2 sum (log M + (g exp(-log M / 2))^2)``, like the kinetic
-        energy: the SGD differentiates it, and ``g^2 / M`` would form ``M^{-2}``."""
+        energy: the SGD differentiates it, and ``g^2 / M`` would form ``M^{-2}``. The whitened
+        score is saturated at :func:`mimcs._numerics.score_limit` (``saturated_square``), so a
+        far-from-mode score of 1e10+ in float32 gives a bounded gradient of the right sign, for the
+        per-unit clip to cut, rather than an ``inf`` that the non-finite guard would skip."""
         log_m = self._log_mass(q, labels, params)
         g = score[self.s:self.e]
-        return 0.5 * jnp.sum(log_m + (g * jnp.exp(-0.5 * log_m)) ** 2)
+        return 0.5 * jnp.sum(log_m + saturated_square(g, -0.5 * log_m))
 
     def geometric_loss(self, params, q, q_new, q_old, labels, score, u, c):
         """The geometric target's loss (:func:`_geometric_log_loss`): the score at ``q``, the
@@ -387,7 +391,7 @@ class ShapedLearnedBlock(_DiagBlock):
         in log space as :meth:`LearnedDiagonalBlock.metric_loss`."""
         log_d = self._log_D(q, labels, params["diag"])
         g = score[self.s:self.e]
-        return 0.5 * jnp.sum(log_d + (g * jnp.exp(-0.5 * log_d)) ** 2)
+        return 0.5 * jnp.sum(log_d + saturated_square(g, -0.5 * log_d))
 
     def geometric_loss(self, params, q, q_new, q_old, labels, score, u, c):
         """The geometric target's loss over ``D(x)`` only, as

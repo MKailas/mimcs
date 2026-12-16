@@ -71,6 +71,7 @@ from ._geometric import SpreadTracker, window_init, window_step
 from ._ema import ema_options
 from .score_mass import _ScoreMassAdapter
 from ._subspace import JaxTracker, tracker_kwargs
+from .._numerics import saturate, score_limit
 
 log = get_logger(__name__)
 
@@ -168,13 +169,16 @@ class _ShapedAdapter(Adapter):
 
             # 2) whiten the block score by the driving D(x); 3) adapt A after the D burn-in.
             def adapt_shape(ss, k=k, shape=shape, drive=drive):
-                D = k._D(q, labels, drive)
-                h = total[k.s:k.e] / jnp.sqrt(D)                      # D^{-1/2}-whitened score
+                # Whitened in log space: D(x) itself overflows float32 at log D > 88.
+                log_D = k._log_D(q, labels, drive)
+                H = score_limit(log_D.dtype)
+                h = saturate(total[k.s:k.e] * jnp.exp(-0.5 * log_D), H)   # D^{-1/2}-whitened
                 u_w = None
                 if geo is not None:
-                    D_new = k._D(geo[0], labels, drive)
-                    D_old = k._D(geo[1], labels, drive)
-                    u_w = geo[2][k.s:k.e] * jnp.sqrt(0.5 * (D_new + D_old))
+                    # sqrt((D_new + D_old) / 2), as a log-sum-exp
+                    log_mid = jnp.logaddexp(k._log_D(geo[0], labels, drive),
+                                            k._log_D(geo[1], labels, drive)) - np.log(2.0)
+                    u_w = saturate(geo[2][k.s:k.e] * jnp.exp(0.5 * log_mid), H)
                 if k.shape_kind == "dense":
                     ss, _, _, _, _ = shape._block("dense", ss, h, u_w, lr, 1.0)
                     return ss, ss["K"]
@@ -350,6 +354,12 @@ class ShapedMetricAdaptation:
                 "shaped metric: %d D(x) adaptation unit(s) over %d warmup iteration(s) were "
                 "skipped for a non-finite KL gradient (per block: %s) --- usually a pathological "
                 "initial fit.", skipped, self._shp_count, per_block)
+        bound = {kid: int(b["shape"]["bound"]) for kid, b in self._shp_blocks_state().items()
+                 if "bound" in b["shape"] and int(b["shape"]["bound"])}
+        if bound:
+            log.warning(
+                "shaped metric: the dense shape's factor diagonal reached the precision's bound and "
+                "was clamped on %d step(s) (per block: %s).", sum(bound.values()), bound)
         if self._shp_ema_on and self._shp_ema:
             log.debug("the EMA D(x) of shaped block(s) %s, after %d update(s), is frozen for "
                       "sampling", sorted(self._shp_ema), self._shp_count)
