@@ -4,7 +4,7 @@ Composed onto a base sampler with :func:`~mimcs.samplers.make_sampler_class`, co
 ``super()`` chains (``docs/design/02_sampler_classes.md``). Three groups, distinguished by which
 chain they hang off and what they write:
 
-* **Adaptation** (``_postprocess_hooks``, warmup only) --- the step size
+* **Adaptation** (an :class:`Adapter` each, run after every warmup transition) --- the step size
   (:class:`RobbinsMonroStepSize`, or :class:`LineSearchStepSizeAdaptation` under a line-search
   integrator), the mass (:class:`ScoreMassAdaptation`, :class:`MassMatrixAdaptation`,
   :class:`LowRankAdaptation`), learned metrics (:class:`MetricAdaptation`,
@@ -25,6 +25,7 @@ is an MRO error. Options are read from ``**kwargs`` by name --- see
 ``docs/reference/algo_kwargs.md``.
 """
 
+from ..samplers.adapters import Adapter, StepInfo, adapter_mixin
 from .step_size import RobbinsMonroStepSize, LineSearchStepSizeAdaptation
 from .covariance import DiagonalCovarianceAdaptation
 from .discrete_marginal import DiscreteMarginalAdaptation
@@ -49,4 +50,5 @@ __all__ = [
     "RobustCenteringAdaptation", "UnitVectorCenteringAdaptation",
     "RelativisticMassAdaptation", "LowRankAdaptation", "HessianSoftnessAdaptation",
     "UniformInit", "StepSizeLineSearch", "PathfinderInit", "ADVIInit", "DADVIInit",
-    "GelmanRubinTermination", "ClassifierTermination"]
+    "GelmanRubinTermination", "ClassifierTermination",
+    "Adapter", "StepInfo", "adapter_mixin"]

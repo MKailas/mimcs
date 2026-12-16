@@ -10,7 +10,7 @@ a cached ``jax.jit``.
 **A wrong reseed does not raise.** It returns arrays of the right shape and dtype holding numbers
 that look plausible, and the chain quietly integrates the wrong thing --- on ``hmm_gaussian`` a
 stale ladder cache collapsed acceptance to zero and drove the step size to 1e-13 in 25 iterations
-(``mimcs.pt.LadderAdaptation._reseed_at_new_betas``). These tests are the guard, and they check the
+(``mimcs.pt.ladder._LadderAdapter._reseed_at_new_betas``). These tests are the guard, and they check the
 properties that a plausible-looking wrong answer would violate.
 
 Seeds are fixed, so pass/fail is deterministic.
@@ -121,7 +121,15 @@ def test_the_ladder_is_not_baked_into_the_compiled_reseed():
 
 def test_the_reseed_is_compiled_once_not_once_per_call():
     """Building the ``jax.jit`` inside the call would retrace every iteration --- all of the risk
-    of compiling and none of the benefit, and nothing would fail."""
+    of compiling and none of the benefit, and nothing would fail.
+
+    Two paths since the unit-vector centering became an Adapter (Stage 2 point 3, round 2): fused,
+    its reseed is traced into the kernel's program, which must compile once however many warmup
+    iterations reseed; eager (initializers, the legacy centering), ``state_at_coordinate`` calls
+    the cached ``_reseed_jit``, which must compile once however many times it is called."""
     s = nuts(unit_vector_center=True, terminate=None)(von_mises_fisher(kappa=5.0).model, 0)
     s.initialize().warmup(120)                    # past ``unit_vector_min_samples``, so it reseeds
+    assert s._fused() and s._windowed() and s._window_jit._cache_size() == 1
+    for _ in range(3):                            # the eager path
+        s.state = s.state_at_coordinate(s.state, s.state.coordinate, sample=s.state.sample)
     assert s._reseed_jit._cache_size() == 1

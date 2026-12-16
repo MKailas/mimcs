@@ -14,6 +14,14 @@ Iteration is::
 (buffer replenishment, adaptation schedules, when to start saving) that need not, or
 must not, be JIT-compiled. The kernel is the only JIT-compiled, pure part.
 
+**Windows.** When nothing in the sampler needs the host between iterations --- every adapter
+fused, no legacy pre/postprocess hook but window-aware observers (termination) --- ``warmup`` and
+``sample`` run ``window_size`` iterations per compiled call instead: a ``lax.while_loop`` over the
+same program (draw, kernel, fused adaptation, the per-iteration record rows), with the host back
+only at window ends, where the records are committed and termination observes and checks.
+Windows end at termination's boundaries and never cross an RNG refill, so the stream, the adapted
+values and the stopping iteration are the per-iteration loop's (``docs/design/02``, "Windows").
+
 Adaptation strategies are mixins cooperating through ``super()`` chains. Six of them:
 ``_init_hooks`` (read options), ``_init_state_hooks``, ``_preprocess_hooks``,
 ``_postprocess_hooks`` (where adaptation runs, warmup only), ``_finalize_hooks`` (once, at the
@@ -26,8 +34,8 @@ concrete sampler class is assembled from a base algorithm class and zero or more
 
 from __future__ import annotations
 
-import enum
 import time
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -36,15 +44,20 @@ import numpy as np
 from .._host import HostCache
 from .._logging import fmt, get_logger
 from ..rng import RNGBuffer, make_rng_draw_class, zero_draw
+from ._phase import Phase
+from .adapters import AdapterRunner, StepInfo, _avals, is_adapter_hook
 
 log = get_logger(__name__)
 
 
-class Phase(enum.Enum):
-    """Coarse run phase. WARMUP adapts and discards; SAMPLING freezes and saves."""
+class _StepCtx(NamedTuple):
+    """One iteration, as the loop saw it: the kernel's input and raw output (what an adapter's
+    :class:`~mimcs.samplers.adapters.StepInfo` reports), and --- when fused adapters ran in the
+    program --- the state they adapted, which the bottom of the postprocess chain substitutes."""
 
-    WARMUP = "warmup"
-    SAMPLING = "sampling"
+    pre: Any
+    raw: Any
+    adapted: Any = None
 
 
 #: Format a logged quantity for a message. Re-exported under the old private name because these
@@ -70,7 +83,7 @@ def _resolve_init_fixed(model, init_position, init_fixed) -> frozenset:
     return frozenset(names)
 
 
-class BaseSampler:
+class BaseSampler(AdapterRunner):
     """Base class for all samplers: owns the loop, RNG buffer, and phase.
 
     Concrete algorithm classes (e.g. :class:`RandomWalkMH`) implement
@@ -95,7 +108,7 @@ class BaseSampler:
     handles_discrete = False
 
     def __init__(self, model, init_position, *, seed: int = 0, buffer_size: int = 1024,
-                 **kwargs):
+                 window_size: int = 100, **kwargs):
         self.model = model
         self._kwargs = dict(kwargs)
         self._seed = int(seed)          # for initialization draws (a dedicated PRNG stream)
@@ -121,10 +134,19 @@ class BaseSampler:
         self._rng_draw_class = make_rng_draw_class(
             type(self).__name__ + "RngDraw", self._draw_components)
         self._rng_buffer = RNGBuffer(seed, self._draw_components, buffer_size)
+        # Iterations per compiled call of the windowed loop (1: the per-iteration loop). A speed
+        # knob only: the stream and every stored value are the same at any size, since a window
+        # never crosses a refill or a termination boundary (``docs/design/02``, "Windows").
+        self._window_size = int(window_size)
+        if self._window_size < 1:
+            raise ValueError(f"window_size must be >= 1, got {window_size!r}")
+        self._window_jit = None
+        self._generated_window_jit = None
 
         # Run bookkeeping (Python side; never inside JIT).
         self._phase = Phase.WARMUP
         self._iteration = 0
+        self._warmup_seen = 0               # warmup iterations, over every warmup() call
         self._samples: list = []
         self._discrete_samples: list = []    # per-sample discrete block (only if the model has one)
         self._gradients: list = []           # per-sample total score (if save_gradients)
@@ -137,6 +159,16 @@ class BaseSampler:
         self._pipeline = False              # inside sample(): commit records one step late
         self._pending = None                # the record awaiting its commit (sample() only)
         self._diag_phase: list = []          # True where the transition was in the SAMPLING phase
+        # Adapters (mimcs.samplers.adapters): their state beside the sampler state, this
+        # iteration's view for them, and their records awaiting the record commit.
+        self._astate: dict = {}
+        self._step_ctx = None
+        self._chain_entry = None
+        self._adapter_pending: dict = {}
+        # Fuse eligible adapters into one compiled program with the kernel (False: run every
+        # adapter in-chain, one jit each --- a debugging and oracle switch).
+        self._fuse_adapters = bool(kwargs.get("fuse_adapters", True))
+        self._program_jit = None
         # Save the (already-computed) total score of each retained sample, so a later factory
         # call need not recompute it. On by default: the memory is usually cheaper than the
         # recompute, and gradient-free algorithms simply have nothing to save.
@@ -164,11 +196,12 @@ class BaseSampler:
         self.state = self._init_state_hooks(self.state)
 
         self._kernel_jit = jax.jit(self.kernel)
+        self._built_kernel_jit = self._kernel_jit     # a patched one (a capture) forces W = 1
 
         log.debug("%s: %d parameter(s), coord_dim %d, ambient_dim %d, seed %d, "
-                  "rng buffer %d; mixins %s", type(self).__name__, len(model.parameters),
-                  model.coord_dim, model.ambient_dim, self._seed, buffer_size,
-                  [c.__name__ for c in type(self).__mro__[1:-1]])
+                  "rng buffer %d, window %d; mixins %s", type(self).__name__,
+                  len(model.parameters), model.coord_dim, model.ambient_dim, self._seed,
+                  buffer_size, self._window_size, [c.__name__ for c in type(self).__mro__[1:-1]])
 
     @property
     def init_fixed(self) -> frozenset:
@@ -217,7 +250,19 @@ class BaseSampler:
         return state
 
     def _postprocess_hooks(self, state):
-        return state
+        """Terminal: the deepest place in the chain's work order, which is where the fused
+        adapters' work belongs (``mimcs.samplers.adapters``). The chain is entered with the kernel's
+        raw output, so every legacy hook's pre-``super()`` read sees it; here the state the program
+        adapted takes its place, before any legacy hook's own work."""
+        ctx = self._step_ctx
+        if ctx is None or ctx.adapted is None:
+            return state
+        if state is not ctx.raw:
+            raise RuntimeError(
+                "a postprocess hook changed the state before calling super(); the fused "
+                "adapters' work would be lost (hooks must call super() first, as documented in "
+                "docs/design/02)")
+        return ctx.adapted
 
     def _host_prefetch(self, state) -> list:
         """Cooperative: the device arrays this iteration's ``postprocess`` will read on the host,
@@ -226,6 +271,22 @@ class BaseSampler:
         (``out = super()._host_prefetch(state); out.append(...)``); listing an array that is then
         not read costs one wasted copy, and leaving one out costs only a separate wait."""
         return list((getattr(state, "diagnostics", None) or {}).values())
+
+    def _window_rows(self, state) -> dict:
+        """Cooperative, **traced**: the per-iteration arrays a window-aware host hook reads, by
+        name, computed inside the window from the iteration's post-adaptation state and stacked
+        over the window (``docs/design/02``, "Windows"). Terminal: none. Prefix the names with
+        the mixin's own (``term_sample``); a mixin that adds rows also implements
+        :meth:`_window_hooks`, which is what lets the loop run windows past its legacy hook."""
+        return {}
+
+    def _window_hooks(self, rows: dict, n: int) -> None:
+        """Cooperative, on the host, after each window: ``rows`` are :meth:`_window_rows`'s arrays
+        for the window's ``n`` iterations (host copies, ``(>= n, ...)``; rows past ``n`` are
+        padding). Runs where the per-iteration loop would have run this mixin's
+        ``_postprocess_hooks`` ``n`` times; a window ends at every :meth:`_next_boundary`, so a
+        termination check falls on the window's last row. Terminal: nothing."""
+        return None
 
     def _finalize_hooks(self, state):
         """Cooperative hook run once when warmup ends and sampling begins. Adaptation mixins
@@ -264,6 +325,26 @@ class BaseSampler:
         """
         return False
 
+    def _next_boundary(self, seen: int) -> int | None:
+        """The smallest warmup-iteration count above ``seen`` at which :meth:`should_stop` may
+        change its answer, or ``None`` if it never will. Cooperative; terminal: never.
+
+        A mixin that overrides :meth:`should_stop` declares here where its answer can flip (a
+        termination mixin: its check iterations), combining with ``super()`` by ``min``. The loop
+        holds it to that (:meth:`warmup` raises on a flip anywhere else), so a driver may run the
+        iterations between two boundaries without asking (``docs/design/02``). A class that
+        overrides ``should_stop`` without this hook is taken to flip at any iteration.
+        ``seen`` counts warmup iterations over every :meth:`warmup` call (``_warmup_seen``).
+        """
+        return None
+
+    def _boundary_after(self, seen: int) -> int | None:
+        """:meth:`_next_boundary`, or ``seen + 1`` when some class overrides ``should_stop``
+        without declaring its boundaries."""
+        if _undeclared_stop(type(self)):
+            return seen + 1
+        return self._next_boundary(seen)
+
     def _warmup_budget(self) -> int:
         """The iteration cap for a ``warmup()`` called without ``n``. Terminal: there is none."""
         raise RuntimeError(
@@ -291,6 +372,8 @@ class BaseSampler:
         and saved scores are retained only during SAMPLING.
         """
         self._iteration += 1
+        if self._phase is Phase.WARMUP:
+            self._warmup_seen += 1
         cache = self._host_cache
         cache.clear()
         # One host snapshot of what the loop and its hooks read (mimcs._host): every copy started
@@ -298,8 +381,12 @@ class BaseSampler:
         # sample(): no hook reads the host there, and the wait would block on the kernel just
         # dispatched instead of leaving it to overlap the previous record's commit.
         if not self._pipeline:
-            cache.prefetch(self._host_prefetch(state))
-        state = self._postprocess_hooks(state)
+            cache.prefetch(self._host_reads(state))
+        self._chain_entry = state            # the chain's raw input (StepInfo.raw)
+        try:
+            state = self._postprocess_hooks(state)
+        finally:
+            self._chain_entry = self._step_ctx = None
         record = self._collect_record(state)
         if self._pipeline:
             # Committed by the next step(), once the next kernel is on the device (see sample()).
@@ -307,6 +394,28 @@ class BaseSampler:
         else:
             self._commit_record(record)
         return state
+
+    def _host_reads(self, state) -> list:
+        """What this iteration's host reads will be, for the one prefetch in :meth:`postprocess`.
+
+        On the legacy path the hooks and the record read ``state`` (or arrays a hook makes, which
+        no prefetch can know). With fused adapters warming up, every hook above the bottom of the
+        chain --- termination --- and the record read the **adapted** state, whose leaves are the
+        program's own output buffers, distinct from the raw ones; prefetching the raw state would
+        copy buffers nobody reads and leave each real read to block on its own. So prefetch the
+        adapted state's reads, its step size and the adapter records, all known before the hooks
+        run: one wait for the iteration (the record's commit then hits the cache)."""
+        ctx = self._step_ctx
+        if ctx is None or ctx.adapted is None or ctx.raw is not state:
+            return self._host_prefetch(state)
+        adapted = ctx.adapted
+        reads = self._host_prefetch(adapted)
+        step = getattr(adapted, "step_size", None)
+        if step is not None:
+            reads.append(step)
+        for rec, _ in self._adapter_pending.values():
+            reads.extend(jax.tree.leaves(rec))
+        return reads
 
     def _collect_record(self, state):
         """What :meth:`postprocess` records for this transition, as device references: every
@@ -337,13 +446,16 @@ class BaseSampler:
                     out["score"] = score
             if self._save_generated:
                 out["generated"] = self._generated_jit(*self._generated_inputs(state))
-        return rec, out, self._phase is Phase.SAMPLING
+        adapt, self._adapter_pending = self._adapter_pending, {}
+        return rec, out, self._phase is Phase.SAMPLING, adapt
 
     def _commit_record(self, record) -> None:
         """Append one transition's record to the store: one prefetch, then the owned copies."""
-        rec, out, sampling = record
+        rec, out, sampling, adapt = record
         cache = self._host_cache
-        cache.prefetch([*rec.values(), *jax.tree.leaves(out)])
+        cache.prefetch([*rec.values(), *jax.tree.leaves(out), *jax.tree.leaves(adapt)])
+        for name, (r, rows) in adapt.items():
+            self._store_adapter_records(name, {k: cache.get(v) for k, v in r.items()}, rows)
         for k, v in rec.items():
             self._diag.setdefault(k, []).append(cache.get(v))
         self._diag_phase.append(sampling)
@@ -374,10 +486,248 @@ class BaseSampler:
         discrete = state.discrete if self.summary_model.discrete_dim else None
         return state.sample, discrete, key
 
+    # --- fused adapters (mimcs.samplers.adapters) ---
+
+    def _adapter_mode(self, cls) -> str:
+        """Fused if no legacy postprocess hook lies below ``cls`` in the MRO (its work then
+        precedes every legacy hook's anyway), else in-chain. Decided once per class."""
+        modes = _adapter_modes(type(self), self._fuse_adapters)
+        for c in cls.__mro__:            # a subclass inherits the decorated class's hooks
+            if c in modes:
+                return modes[c]
+        return "in_chain"
+
+    def _fused(self) -> list:
+        """The fused adapters, in work order (base-first)."""
+        fused = self.__dict__.get("_fused_list")
+        if fused is None:
+            modes = _adapter_modes(type(self), self._fuse_adapters)
+            fused = [self._adapter_of(c) for c in reversed(type(self).__mro__)
+                     if modes.get(c) == "fused"]
+            self._fused_list = fused
+        return fused
+
+    def _program_body(self):
+        """The program, unjitted: the kernel, then (if ``adapting``) every fused adapter in work
+        order. Returns the raw output, the adapted state (the raw one when not adapting), the
+        adaptation state and the adapters' records (zeros when not adapting)."""
+        fused = self._fused()
+
+        def program(state, astate, adapting):
+            raw = self.kernel(state)
+
+            def adapt(args):
+                astate, st = args
+                recs = {}
+                for ad in fused:
+                    a, st, rec = ad.step(astate[ad.name], st, StepInfo(pre=state, raw=raw))
+                    astate = {**astate, ad.name: a}
+                    recs[ad.name] = rec
+                return astate, st, recs
+
+            def skip(args):
+                shapes = jax.eval_shape(adapt, args)[2]
+                return args[0], args[1], jax.tree.map(
+                    lambda s: jnp.zeros(s.shape, s.dtype), shapes)
+
+            astate, adapted, recs = jax.lax.cond(adapting, adapt, skip, (astate, raw))
+            return raw, adapted, astate, recs
+
+        return program
+
+    def _program(self):
+        """One compiled program for both phases (:meth:`_program_body`, jitted)."""
+        if self._program_jit is None:
+            self._program_jit = jax.jit(self._program_body())
+        return self._program_jit
+
+    def _program_astate(self, state, adapting: bool) -> dict:
+        """The fused adapters' state for this call: created (and kept) at the first warmup
+        iteration; outside warmup, a throwaway of the right shape if there is none yet."""
+        out = {}
+        for ad in self._fused():
+            a = self._astate.get(ad.name)
+            if a is None:
+                a = self._adapter_state_for(ad, state) if adapting else ad.init(state)
+            out[ad.name] = a
+        return out
+
+    def _stash_adapter_records(self, name: str, rec: dict, rows: int = 1) -> None:
+        """Adapter records ride with the iteration's record: copied in its one prefetch."""
+        self._adapter_pending[name] = (rec, rows)
+
+    # --- windows (docs/design/02, "Windows") ---
+
+    def _windowed(self) -> bool:
+        """Do ``warmup``/``sample`` run windows? Only with ``window_size > 1``, a class whose
+        per-iteration host work all has a window form (:func:`_window_capable`), and a loop
+        nobody has patched on this instance (a capture wrapping ``postprocess``, a recording
+        ``_postprocess_hooks`` or ``_kernel_jit`` must see every iteration)."""
+        if self._window_size <= 1:
+            return False
+        d = self.__dict__
+        if any(k in d for k in ("step", "preprocess", "postprocess", "_preprocess_hooks",
+                                "_postprocess_hooks")):
+            return False
+        if d.get("_kernel_jit") is not d.get("_built_kernel_jit"):
+            return False
+        return _window_capable(type(self), self._fuse_adapters)
+
+    def _window_ready(self) -> bool:
+        """Can the current state be carried through a window? Its loop carries one signature, so a
+        kernel whose transition changes the state's (none in the library; a Gibbs-only sampler's
+        ``log_prob`` once went ``()`` -> ``(1,)``) takes single steps until it stops changing.
+        Checked by one trace, until it first holds."""
+        if self.__dict__.get("_window_signature_ok"):
+            return True
+        ok = _avals(jax.eval_shape(self.kernel, self.state)) == _avals(self.state)
+        self._window_signature_ok = ok
+        return ok
+
+    def _window(self):
+        """The compiled window: a ``lax.while_loop`` over the program body with a traced trip
+        count ``n``, iteration ``i`` taking its RNG draw from ``draws[i]`` and writing its record
+        row (:meth:`_window_row`) into row ``i`` of buffers ``window_size`` deep. Every window
+        length --- warmup or sampling, cut short by a boundary or a refill --- is one executable;
+        rows past ``n`` stay zero (padding the commit ignores).
+
+        Not a ``lax.scan`` with each slot masked by ``lax.cond(i < n, ...)``: that puts the kernel
+        --- its trajectory loops included --- inside a conditional, which on the GPU cost 24% per
+        gradient on parallel-tempered bci (an 8 MB state copied inside the loops) and nothing on
+        a single chain. The loop has no conditional around the kernel and runs at the plain
+        scan's speed (gpu_windows/PREDICTIONS.md, "Diagnostic read")."""
+        if self._window_jit is None:
+            body = self._program_body()
+            width = self._window_size
+
+            def window(state, astate, draws, n, adapting):
+                def live(st, a, d):
+                    raw, adapted, a2, recs = body(st._replace(rng_draw=d), a, adapting)
+                    return adapted, a2, self._window_row(adapted, recs)
+
+                first = jax.tree.map(lambda x: x[0], draws)
+                shapes = jax.eval_shape(live, state, astate, first)[2]
+                rows = jax.tree.map(lambda x: jnp.zeros((width,) + x.shape, x.dtype), shapes)
+
+                def more(c):
+                    return c[0] < n
+
+                def step(c):
+                    i, st, a, rows = c
+                    d = jax.tree.map(lambda x: jax.lax.dynamic_index_in_dim(x, i, keepdims=False),
+                                     draws)
+                    st, a, row = live(st, a, d)
+                    rows = jax.tree.map(
+                        lambda buf, r: jax.lax.dynamic_update_index_in_dim(buf, r, i, 0), rows, row)
+                    return i + 1, st, a, rows
+
+                _, st, a, rows = jax.lax.while_loop(
+                    more, step, (jnp.zeros((), jnp.int32), state, astate, rows))
+                return st, a, rows
+
+            self._window_jit = jax.jit(window)
+        return self._window_jit
+
+    def _window_row(self, state, recs) -> dict:
+        """One iteration's record, traced (what :meth:`_collect_record` and the window-aware
+        hooks read): every diagnostic, the step size, the fused adapters' records, the retained
+        draw, labels and score, the derived quantities' inputs, and :meth:`_window_rows`."""
+        row = {"diag": dict(getattr(state, "diagnostics", None) or {}), "recs": recs,
+               "sample": self._retained_sample(state), "hooks": self._window_rows(state)}
+        step = getattr(state, "step_size", None)
+        if step is not None:
+            row["step_size"] = step
+        if self.model.discrete_dim:
+            row["discrete"] = self._retained_discrete(state)
+        if self._save_gradients:
+            score = self._current_score(state)
+            if score is not None:
+                row["score"] = score
+        if self._save_generated:
+            row["generated"] = self._generated_inputs(state)
+        return row
+
+    def _window_advance(self, k: int) -> int:
+        """Run one window of at most ``k`` iterations in the current phase (fewer if the RNG
+        buffer refills sooner or ``k`` exceeds ``window_size``), commit its records, and return
+        how many ran."""
+        buf = self._rng_buffer
+        k = min(int(k), self._window_size, buf.available())
+        adapting = self._phase is Phase.WARMUP
+        draws = self._rng_draw_class(**buf.take(k, self._window_size))
+        state = self.state
+        if any(self._astate.get(ad.name) is None for ad in self._fused()):
+            # an adapter's state is created from the first iteration's input, as in step()
+            state = state._replace(rng_draw=jax.tree.map(lambda x: x[0], draws))
+        astate = self._program_astate(state, adapting)
+        st, astate, rows = self._window()(self.state, astate, draws, k, adapting)
+        if adapting:
+            self._astate.update(astate)
+        self.state = st
+        self._commit_window(jax.device_get(rows), k)
+        return k
+
+    def _commit_window(self, rows: dict, n: int) -> None:
+        """The window's ``n`` records, appended as ``n`` per-iteration commits would have (the
+        same values in the same order), then the window-aware hooks."""
+        sampling = self._phase is Phase.SAMPLING
+        self._iteration += n
+        if not sampling:
+            self._warmup_seen += n
+        diag = dict(rows["diag"])
+        if "step_size" in rows:
+            diag["step_size"] = rows["step_size"]
+        for k, v in diag.items():
+            # an owned block: its rows must not pin the window's (on CPU, device) buffer
+            self._diag.setdefault(k, []).extend(np.array(v[:n]))
+        self._diag_phase.extend([sampling] * n)
+        if sampling:
+            # Owned copies, one per row: a view would pin the window's whole array (on the CPU
+            # backend, the device buffer itself; see _collect_record).
+            def rows_of(x):
+                return [np.array(r) for r in x[:n]]
+            self._samples.extend(rows_of(rows["sample"]))
+            if "discrete" in rows:
+                self._discrete_samples.extend(rows_of(rows["discrete"]))
+            if "score" in rows:
+                self._gradients.extend(rows_of(rows["score"]))
+            if "generated" in rows:
+                fl, it = jax.device_get(self._generated_window()(*rows["generated"]))
+                self._generated_float.extend(rows_of(fl))
+                self._generated_int.extend(rows_of(it))
+        else:
+            for name, rec in rows["recs"].items():
+                if n == 1:
+                    self._store_adapter_records(name, {k: v[0] for k, v in rec.items()})
+                else:
+                    self._store_adapter_records(name, {k: v[:n] for k, v in rec.items()}, n)
+        self._window_hooks(rows["hooks"], n)
+
+    def _generated_window(self):
+        """The derived quantities of a window's draws: the per-draw function mapped over the
+        window's rows (padding rows included, and discarded)."""
+        if self._generated_window_jit is None:
+            gen = self.summary_model.generated_flat
+            self._generated_window_jit = jax.jit(
+                lambda s, d, key: jax.lax.map(lambda x: gen(*x), (s, d, key)))
+        return self._generated_window_jit
+
     def step(self):
         """Advance the chain by one iteration."""
-        self.state = self.preprocess(self.state)
-        self.state = self._kernel_jit(self.state)
+        pre = self.state = self.preprocess(self.state)
+        if self._fused():
+            adapting = self._phase is Phase.WARMUP
+            raw, adapted, astate, recs = self._program()(
+                pre, self._program_astate(pre, adapting), adapting)
+            if adapting:
+                self._astate.update(astate)
+                for name, rec in recs.items():
+                    self._stash_adapter_records(name, rec)
+            self.state = raw
+            self._step_ctx = _StepCtx(pre, raw, adapted if adapting else None)
+        else:
+            self.state = self._kernel_jit(self.state)
+            self._step_ctx = _StepCtx(pre, self.state)
         # Inside sample(), the previous transition's record is copied to the host only now, while
         # this kernel runs on the device (nothing the kernel reads depends on it).
         self._flush_pending()
@@ -416,10 +766,12 @@ class BaseSampler:
 
         A kernel whose output has different shapes or dtypes from its input (none in the library
         does: every kernel keeps the state's signature, ``tests/test_discrete.py``) is run once
-        more on its own output, so the signature the loop will actually call is compiled too. The other jitted
-        pieces (the RNG buffer, adaptation updates, derived quantities) still compile on first use;
-        they are small. Call it after :meth:`initialize` (which may compile its own line search)
-        and before :meth:`warmup`. Returns ``self``.
+        more on its own output, so the signature the loop will actually call is compiled too. The
+        other jitted pieces (the RNG buffer, adaptation updates, derived quantities) still compile
+        on first use; they are small. Under windows the executable compiled is the window, run
+        with no live slot (``k = 0``: nothing moves, no draw is consumed). Call it after
+        :meth:`initialize` (which may compile its own line search) and before :meth:`warmup`.
+        Returns ``self``.
         """
         t = time.perf_counter()
 
@@ -428,11 +780,24 @@ class BaseSampler:
             return str(treedef), [(np.shape(x), np.result_type(x),
                                    bool(getattr(x, "weak_type", False))) for x in leaves]
 
-        out = self._kernel_jit(self.state)
-        if avals(out) != avals(self.state):
-            out = self._kernel_jit(out)
+        if self._windowed() and self._window_ready():
+            # The one executable both phases run, every window length: no live slot here.
+            draws = self._rng_draw_class(**self._rng_buffer.take(0, self._window_size))
+            out = self._window()(self.state, self._program_astate(self.state, False), draws, 0,
+                                 False)
+            what = (f"window of {self._window_size} iteration(s) with {len(self._fused())} "
+                    f"fused adapter(s)")
+        elif self._fused():
+            # The one program both phases run (warmup and sampling share it via a traced flag).
+            out = self._program()(self.state, self._program_astate(self.state, False), False)
+            what = f"kernel with {len(self._fused())} fused adapter(s)"
+        else:
+            out = self._kernel_jit(self.state)
+            if avals(out) != avals(self.state):
+                out = self._kernel_jit(out)
+            what = "kernel"
         jax.block_until_ready(out)
-        log.info("kernel compiled in %.1f s", time.perf_counter() - t)
+        log.info("%s compiled in %.1f s", what, time.perf_counter() - t)
         return self
 
     def warmup(self, n: int | None = None):
@@ -448,10 +813,29 @@ class BaseSampler:
         n = self._warmup_budget() if n is None else int(n)
         log.debug("warmup starting, up to %d iteration(s)", n)
         completed, stopped = 0, False
-        for _ in range(n):
-            self.step()
-            completed += 1
-            if self.should_stop():
+        before = self.should_stop() if n > 0 else False
+        windowed = self._windowed()
+        while completed < n:
+            boundary = self._boundary_after(self._warmup_seen)
+            if windowed and self._window_ready():
+                # A window never runs past the next boundary: should_stop() is asked exactly where
+                # the per-iteration loop could have seen it flip.
+                left = n - completed
+                if boundary is not None:
+                    left = min(left, boundary - self._warmup_seen)
+                completed += self._window_advance(left)
+            else:
+                self.step()
+                completed += 1
+            now = self.should_stop()
+            if now != before and boundary != self._warmup_seen:
+                raise RuntimeError(
+                    f"should_stop() changed its answer at warmup iteration {self._warmup_seen}, "
+                    f"which no mixin declared as a boundary (the next declared one was "
+                    f"{boundary}): a mixin overriding should_stop() must say where it can flip, "
+                    f"through _next_boundary()")
+            before = now
+            if now:
                 stopped = True
                 break
         self._warmup_end_hooks(completed, stopped)
@@ -475,8 +859,17 @@ class BaseSampler:
         # stored in the same order, and the store is complete again before anything reads it.
         self._pipeline = True
         try:
-            for _ in range(int(n)):
-                self.step()
+            if self._windowed():
+                left = int(n)
+                while left > 0:
+                    if self._window_ready():
+                        left -= self._window_advance(left)
+                    else:
+                        self.step()
+                        left -= 1
+            else:
+                for _ in range(int(n)):
+                    self.step()
         finally:
             self._pipeline = False
             self._flush_pending()
@@ -669,6 +1062,70 @@ class BaseSampler:
                      if self._save_generated else None),
             collapse=collapse)
         return self._summary
+
+
+def _adapter_modes(cls, fuse: bool) -> dict:
+    """``{adapter-mixin class: "fused" | "in_chain"}`` for a sampler class. Walks the MRO from
+    the base upward --- postprocess work order --- and fuses the adapters met before the first
+    legacy ``_postprocess_hooks``; every later one runs in-chain, after the legacy work below it."""
+    key = (cls, fuse)
+    modes = _MODES.get(key)
+    if modes is None:
+        modes, legacy = {}, not fuse
+        for c in reversed(cls.__mro__):
+            hook = vars(c).get("_postprocess_hooks")
+            if hook is None or c is BaseSampler:
+                continue
+            if is_adapter_hook(hook):
+                modes[c] = "in_chain" if legacy else "fused"
+            else:
+                legacy = True
+        _MODES[key] = modes
+    return modes
+
+
+_MODES: dict = {}
+
+
+def _undeclared_stop(cls) -> bool:
+    """Does some class in ``cls``'s MRO override ``should_stop`` without also declaring
+    ``_next_boundary``? (Then every iteration counts as a boundary.)"""
+    hit = _UNDECLARED.get(cls)
+    if hit is None:
+        hit = any("should_stop" in vars(c) and "_next_boundary" not in vars(c)
+                  for c in cls.__mro__ if c is not BaseSampler)
+        _UNDECLARED[cls] = hit
+    return hit
+
+
+_UNDECLARED: dict = {}
+
+
+def _window_capable(cls, fuse: bool) -> bool:
+    """Can ``cls`` run windows? Every adapter fused, no class but the base with a
+    ``_preprocess_hooks`` (it would have to run between iterations), every legacy
+    ``_postprocess_hooks`` paired with its own window form (``_window_hooks``: an observer, like
+    termination, that can take a window's rows afterwards), and declared stopping boundaries."""
+    key = (cls, fuse)
+    ok = _WINDOWABLE.get(key)
+    if ok is None:
+        modes = _adapter_modes(cls, fuse)
+        ok = fuse and not _undeclared_stop(cls) and all(m == "fused" for m in modes.values())
+        for c in cls.__mro__:
+            if not ok:
+                break
+            if c is BaseSampler:
+                continue
+            own = vars(c)
+            hook = own.get("_postprocess_hooks")
+            if "_preprocess_hooks" in own or (
+                    hook is not None and not is_adapter_hook(hook) and "_window_hooks" not in own):
+                ok = False
+        _WINDOWABLE[key] = ok
+    return ok
+
+
+_WINDOWABLE: dict = {}
 
 
 def make_sampler_class(*bases, name: str | None = None) -> type:

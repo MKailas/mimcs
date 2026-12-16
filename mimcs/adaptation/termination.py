@@ -157,6 +157,18 @@ class _WarmupTermination:
     def _warmup_budget(self) -> int:
         return self._term_max_warmup
 
+    def _next_boundary(self, seen: int) -> int | None:
+        """The next check: the answer of :meth:`should_stop` changes only inside a check, i.e. at
+        a count that is ``>= min_warmup`` and a multiple of ``check_every``. Counted on this
+        mixin's own ``_term_seen`` and translated to the loop's ``seen`` (the two agree whenever
+        the loop drives the hooks)."""
+        sup = super()._next_boundary(seen)
+        every = self._term_check_every
+        nxt = max(self._term_seen + 1, self._term_min_warmup)
+        nxt = -(-nxt // every) * every
+        mine = seen + (nxt - self._term_seen)
+        return mine if sup is None else min(sup, mine)
+
     # --- observation ---
 
     def _host_prefetch(self, state) -> list:
@@ -172,21 +184,45 @@ class _WarmupTermination:
         state = super()._postprocess_hooks(state)
         if self._phase is not Phase.WARMUP:
             return state
+        # An owned copy (see BaseSampler.postprocess), shared with the store (mimcs._host); read
+        # only if this draw is kept.
+        self._term_observe(lambda: host_array(self, state.sample),
+                           lambda: host_array(self, state.discrete))
+        return state
 
+    # --- the same observation, a window at a time (docs/design/02, "Windows") ---
+
+    def _window_rows(self, state) -> dict:
+        out = super()._window_rows(state)
+        out["term_sample"] = state.sample
+        if self.model.discrete_dim:
+            out["term_discrete"] = state.discrete
+        return out
+
+    def _window_hooks(self, rows: dict, n: int) -> None:
+        super()._window_hooks(rows, n)
+        if self._phase is not Phase.WARMUP:
+            return
+        sample, discrete = rows["term_sample"], rows.get("term_discrete")
+        for i in range(n):
+            # owned copies: a view would pin the window's array until the next check
+            self._term_observe(lambda: np.array(sample[i]), lambda: np.array(discrete[i]))
+
+    def _term_observe(self, sample, discrete) -> None:
+        """One warmup draw (``sample()`` / ``discrete()`` read it on demand): buffered if the
+        thinning keeps it, then the check if this is a check iteration."""
         self._term_seen += 1
         if self._term_seen % self._term_thin == 0:
             # Buffer the raw draw and convert in batches at each check: one vmapped call per
             # check rather than a JAX dispatch per iteration, and the features are what we keep.
-            # An owned copy (see BaseSampler.postprocess), shared with the store (mimcs._host).
-            self._term_pending.append(host_array(self, state.sample))
+            self._term_pending.append(sample())
             if self.model.discrete_dim:
-                self._term_pending_discrete.append(host_array(self, state.discrete))
+                self._term_pending_discrete.append(discrete())
 
         if (self._term_seen >= self._term_min_warmup
                 and self._term_seen % self._term_check_every == 0):
             self._term_flush()
             self._term_check()
-        return state
 
     def _term_flush(self) -> None:
         if not self._term_pending:

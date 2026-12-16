@@ -404,14 +404,14 @@ def test_exact_gibbs_reads_the_proposal_stream_and_not_the_acceptance_one():
         s = GIBBS_ONLY(model, model.default_sample(), seed=0, discrete_update=methods)
         s.initialize()
         if corrupt:
-            orig = s._rng_buffer.next
+            buf = s._rng_buffer
+            orig_next, orig_take = buf.next, buf.take
 
-            def patched():
-                raw = dict(orig())
+            def zeroed(raw):
                 # zeros make log(u) = -inf, so a Metropolis step rejects everything
-                raw["discrete_accept"] = jnp.zeros_like(raw["discrete_accept"])
-                return raw
-            s._rng_buffer.next = patched
+                return {**raw, "discrete_accept": jnp.zeros_like(raw["discrete_accept"])}
+            buf.next = lambda: zeroed(orig_next())                  # the per-iteration loop
+            buf.take = lambda k, width: zeroed(orig_take(k, width))  # windows
         s.warmup(50)
         s.sample(300)
         return np.asarray(s.get_discrete_flat())
@@ -478,6 +478,9 @@ def test_a_metropolis_only_model_is_bit_for_bit_unchanged(name):
 
     ``binary`` is Gibbs-only and holds under any JAX; ``loop`` and ``scan`` run NUTS and are skipped
     off :data:`GOLDEN_JAX`. Even there a different CPU (vector width) could in principle move them.
+    ``loop`` and ``scan`` were regenerated when the step size became an Adapter (GPU warmup plan,
+    Stage 2 point 3: their warmup's step-size arithmetic moved to float32 XLA); ``binary`` has no
+    continuous adaptation and is the original capture.
     """
     import pathlib
     if name != "binary" and jax.__version__ != GOLDEN_JAX:

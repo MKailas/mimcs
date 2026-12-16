@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.1.25
+
+- **Adapter protocol** (`mimcs.samplers.adapters`; GPU warmup plan, Stage 2). A mixin adapts
+  through an `Adapter` (`init` / `step` / `finalize`, pure JAX over a state pytree kept beside the
+  sampler state, declared with `@adapter_mixin`). One with no legacy postprocess hook below it runs
+  inside one compiled program with the kernel; any other runs in-chain at its own place, so the
+  order of work is unchanged (`fuse_adapters=False` forces in-chain). Per-iteration records go to
+  `adaptation_records()`.
+- **Warmup boundaries.** A mixin overriding `should_stop()` declares where its answer can change
+  (`_next_boundary`; termination: its checks), and `warmup()` raises on a flip anywhere else.
+- **Every adaptation ported to an Adapter**, in three rounds: step size, score mass, learned metric,
+  discrete; low rank (trackers in JAX), shaped metric, unit-vector centering; covariance and
+  relativistic masses, Hessian softness, centering, RWMH proposal covariance. A factory sampler now
+  fuses its whole adaptation, which under float32 runs in float32 (it was float64 NumPy). Replayed
+  open loop against the frozen legacy mixins: x64 1e-16..3e-13 per iteration on every option, PT
+  hosts included; float32 within 1.6e-6 of the float64 reference on benign targets. Goldens
+  regenerated, two seeds re-pinned, two tests restated (each measured over 8-24 seeds in both arms).
+  A PT sampler forwards `_warmup_end_hooks` to its rung hosts (their warnings were dropped); Kesten
+  acceleration works with a per-rung step size.
+- **Parallel tempering adapts in one compiled program** (point 4). The rung hosts' adapters run
+  under one `jax.vmap` over the rungs, bitwise equal to the per-rung loop, and the ladder's update
+  and reseed are an adapter (x64 <= 6.3e-16 against the frozen host loop on 11 configurations). A
+  per-temperature mixin with a legacy hook keeps the loop (`PerTemperatureHostLoop`). The in-graph
+  ladder gain differs from the host's by an ulp: PT goldens regenerated.
+- **Fused warmup reads the host in one wait** (was three per iteration): `postprocess` prefetches
+  the adapted state's reads, step size and adapter records together. Values unchanged.
+- **Windows** (Stage 3). `warmup()` and `sample()` run `window_size` iterations per compiled call
+  (default 100; set like `buffer_size`; 1 is the per-iteration loop): a `lax.while_loop` with a
+  traced trip count, records committed and termination checked at window ends. Windows never cross
+  an RNG refill or a termination boundary, so the stream is the per-iteration loop's (bitwise on
+  CPU). GH200, x64, 8-16 seeds, warmup / sampling time against `window_size=1`: small models
+  0.15-0.54x, bci 0.85-0.93x, PT bci 0.89-0.95x; the per-gradient cost unchanged, sampling
+  statistics indistinguishable from a rounding control. (A first, `lax.cond`-masked `lax.scan` form
+  cost PT 24% per gradient.) A legacy hook, an in-chain adapter or a patched loop keeps the
+  per-iteration loop; termination gained a window form.
+- **Float32 adaptation hardened** (`mimcs/_numerics.py`; doc 02). In float32 a whitened score of
+  1e10 silently stalled every dense, low-rank, learned and relativistic step and 1e20 made the
+  diagonal and dense ones `nan` (33 of 35 stress cases). Scores now enter squared only whitened in
+  log space, saturated at `finfo.max^(1/4) / 2`, with scaled clip norms; score-driven log masses
+  are clamped at `log(finfo.max) - 8` and covariance masses floored at its negative, each bind
+  warned at warmup end; a runaway ladder or centering scale is reported, not clamped. The dense
+  multiplicative step uses `chol(M)`. Exact up to rounding in float64; loop goldens regenerated.
+
 ## v0.1.24
 
 - **One host snapshot per iteration** (`mimcs/_host.py`). The loop and its hooks read the kernel's

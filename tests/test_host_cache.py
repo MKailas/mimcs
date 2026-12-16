@@ -86,18 +86,34 @@ def test_the_host_gather_matches_the_kinetics_own():
 
 # --- the pipelined sampling store ------------------------------------------------------------- #
 
-def _gauss_sampler(seed=0):
+def _gauss_sampler(seed=0, **kw):
     from mimcs.model import EuclideanParameter, Model
     from mimcs.testing import nuts
     m = Model([EuclideanParameter("x", (3,))], {"lp": lambda p: -0.5 * jnp.sum(p["x"] ** 2)})
-    return nuts()(m, seed)
+    return nuts(**kw)(m, seed)
+
+
+#: the loop paths: windows of the fused program (``_window_jit``, the default), the per-iteration
+#: loop with every adaptation fused into one compiled program (``_program_jit``), and the plain
+#: kernel with the adapters in-chain (``fuse_adapters=False``; ``_kernel_jit``)
+PATHS = {"window": dict(window_size=4), "fused": dict(window_size=1),
+         "kernel": dict(fuse_adapters=False)}
+
+
+def _transition_jit(s, path):
+    return {"window": s._window, "fused": s._program}.get(path, lambda: s._kernel_jit)()
+
+
+#: where each path's compiled call lives on the sampler
+_ATTR = {"window": "_window_jit", "fused": "_program_jit", "kernel": "_kernel_jit"}
 
 
 def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
     """Inside `sample()` a transition's record is committed only after the next kernel has been
     dispatched, so the host copies overlap device work; the store must be complete (and in order)
-    when `sample()` returns, and nothing may be left pending."""
-    s = _gauss_sampler()
+    when `sample()` returns, and nothing may be left pending. (The per-iteration loop's mechanism:
+    a window commits its records together, after it returns.)"""
+    s = _gauss_sampler(window_size=1)
     s.warmup(50)
     seen = []
     commit = s._commit_record
@@ -113,41 +129,51 @@ def test_sampling_commits_each_record_one_step_late_and_completes_the_store():
     assert len(s._diag_phase) == 70 and all(len(v) == 70 for v in s._diag.values())
 
 
-def test_an_error_inside_sample_still_leaves_a_consistent_store():
-    s = _gauss_sampler()
+@pytest.mark.parametrize("path", list(PATHS))
+def test_an_error_inside_sample_still_leaves_a_consistent_store(path):
+    """The failing call is the 6th iteration's, or (windows of 4) the 2nd window's: everything
+    before it is stored, nothing of it."""
+    s = _gauss_sampler(**PATHS[path])
     s.warmup(20)
-    kernel, calls = s._kernel_jit, []
+    attr = _ATTR[path]
+    kernel, calls = getattr(s, attr), []
+    assert kernel is not None
+    fail_at, kept = (2, 4) if path == "window" else (6, 5)
 
-    def failing(state):
+    def failing(*args):
         calls.append(1)
-        if len(calls) == 6:
+        if len(calls) == fail_at:
             raise RuntimeError("boom")
-        return kernel(state)
-    s._kernel_jit = failing
+        return kernel(*args)
+    setattr(s, attr, failing)
     with pytest.raises(RuntimeError, match="boom"):
         s.sample(10)
-    assert len(s._samples) == 5 and s._pending is None and not s._pipeline
-    assert len(s._diag_phase) == 25 and all(len(v) == 25 for v in s._diag.values())
-    s._kernel_jit = kernel
+    assert len(s._samples) == kept and s._pending is None and not s._pipeline
+    assert len(s._diag_phase) == 20 + kept
+    assert all(len(v) == 20 + kept for v in s._diag.values())
+    setattr(s, attr, kernel)
     s.sample(5)                                               # and it carries on normally
-    assert len(s._samples) == 10
+    assert len(s._samples) == kept + 5
 
 
 # --- compile() --------------------------------------------------------------------------------- #
 
-def test_compile_warms_the_kernel_and_changes_nothing():
-    """`compile()` runs the kernel once and throws the result away: afterwards the loop must not
-    compile the kernel again, and the chain must be bit-identical to one without the call."""
-    a, b = _gauss_sampler(seed=3), _gauss_sampler(seed=3)
+@pytest.mark.parametrize("path", list(PATHS))
+def test_compile_warms_the_kernel_and_changes_nothing(path):
+    """`compile()` runs the kernel (or, fused, the program) once and throws the result away:
+    afterwards the loop must not compile it again, and the chain must be bit-identical to one
+    without the call."""
+    a, b = _gauss_sampler(seed=3, **PATHS[path]), _gauss_sampler(seed=3, **PATHS[path])
+    assert bool(a._fused()) == (path != "kernel") and a._windowed() == (path == "window")
     state = a.state
     assert a.compile() is a
     assert a.state is state                                   # nothing moved
-    n = a._kernel_jit._cache_size()
+    n = _transition_jit(a, path)._cache_size()
     assert n >= 1
     for s in (a, b):
         s.warmup(30)
         s.sample(20)
-    assert a._kernel_jit._cache_size() == n                   # no compile inside the loop
+    assert _transition_jit(a, path)._cache_size() == n        # no compile inside the loop
     assert np.array_equal(a.get_samples_flat(), b.get_samples_flat())
     assert all(np.array_equal(a.diagnostics("all")[k], b.diagnostics("all")[k])
                for k in b.diagnostics("all"))
@@ -177,3 +203,41 @@ def test_compile_covers_a_kernel_whose_first_transition_changes_the_state_signat
     s.warmup(10)
     s.sample(10)
     assert s._kernel_jit._cache_size() == n
+
+
+def test_a_fused_warmup_iteration_reads_the_host_in_one_wait(monkeypatch):
+    """With the adapters fused, the hooks above them (termination) and the record read the
+    *adapted* state, whose buffers the program returns separately from the raw ones. The one
+    prefetch must therefore be of the adapted state's reads: then each warmup iteration copies to
+    the host in exactly one batch, and nothing blocks on a copy of its own afterwards. (Prefetching
+    the raw state instead cost three waits an iteration: the wasted raw batch, termination's sample
+    on its own, and the record's diagnostics, step size and adapter records as a second batch.)"""
+    import mimcs._host as H
+    from mimcs.factory import default_spec
+    from mimcs.testing import correlated_gaussian
+    spec = default_spec(correlated_gaussian().model)        # classifier termination on top
+    s = spec.build(seed=0, window_size=1)                   # the per-iteration loop's reads
+    assert s._fused() and spec.terminate == "classifier"
+    s.warmup(3)                                             # compile outside the count
+    counts = {"batches": 0, "lone": 0}
+    inside = [False]
+    owned, prefetch = H._owned, H.HostCache.prefetch
+
+    def counting_owned(x):
+        if not inside[0]:
+            counts["lone"] += 1
+        return owned(x)
+
+    def counting_prefetch(self, arrays):
+        before = len(self._copies)
+        inside[0] = True
+        try:
+            prefetch(self, arrays)
+        finally:
+            inside[0] = False
+        counts["batches"] += len(self._copies) > before
+
+    monkeypatch.setattr(H, "_owned", counting_owned)
+    monkeypatch.setattr(H.HostCache, "prefetch", counting_prefetch)
+    s.warmup(20)
+    assert counts == {"batches": 20, "lone": 0}, counts

@@ -132,4 +132,4 @@ def test_the_tracker_draws_no_randomness():
     assert np.array_equal(np.asarray(a.state.coordinate), np.asarray(b.state.coordinate))
     a.warmup(400); b.warmup(400)
     assert not np.array_equal(np.asarray(a.state.coordinate), np.asarray(b.state.coordinate))
-    assert isinstance(b._lr_blocks["T"]._tracker, _HeldBasisTracker)
+    assert b._lr_blocks["T"]._tracker.kind == "held_basis"   # (the adapter's JaxTracker state)

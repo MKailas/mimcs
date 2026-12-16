@@ -27,7 +27,8 @@ Poisson(0.5) and Poisson(1) the two choices settle at IACT ~3.1 and ~3.2 against
 Adaptation runs during warmup only. The statistics it reads are written by the sweep into the
 parameter's own proposal entry, ``state.discrete_proposal_params[name]`` (see
 :class:`~mimcs.samplers.discrete_updates.RandomWalkUpdate`); this mixin moves ``log_scale`` and
-nothing else.
+nothing else. It is an :class:`~mimcs.samplers.adapters.Adapter` (pure JAX, runnable inside the
+kernel's compiled program); its own state is the step counter and the report's pooled acceptance.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .._logging import get_logger
-from ..samplers.base import Phase
+from ..samplers.adapters import Adapter, adapter_mixin
 
 log = get_logger(__name__)
 
@@ -51,6 +52,44 @@ DEFAULT_TARGET_ACCEPT = 1.0 / 3.0
 _REPORT_EMA = 0.02
 
 
+class _RandomWalkAdapter(Adapter):
+    """``rho <- clip(rho + gain_n (alpha_bar - target), rho_min, rho_max)`` per random-walk
+    coordinate over its genuine proposals; ``bounds`` is empty when nothing is owned (a no-op)."""
+
+    name = "discrete_random_walk"
+
+    def __init__(self, bounds, target: float, rate: float, kappa: float, n0: float):
+        self.bounds, self.target, self.rate, self.kappa, self.n0 = bounds, target, rate, kappa, n0
+
+    def init(self, state):
+        return {"count": jnp.zeros((), jnp.int32),
+                "pooled": {name: jnp.asarray(self.target, float) for name, _, _ in self.bounds}}
+
+    def step(self, a, state, info):
+        if not self.bounds:
+            return a, state, {}
+        count = a["count"] + 1
+        gain = self.rate * (count + self.n0) ** (-self.kappa)
+        params = state.discrete_proposal_params
+        new, pooled = {}, {}
+        for name, lo, hi in self.bounds:
+            e = params[name]
+            n = e["n_proposed"]
+            alpha_bar = e["accept_sum"] / jnp.maximum(n, 1.0)
+            # A coordinate with no genuine proposal this iteration (every step clamped onto
+            # itself) carries no information about its scale, so it is left where it is.
+            step = jnp.where(n > 0, gain * (alpha_bar - self.target), 0.0)
+            new[name] = {**e, "log_scale": jnp.clip(e["log_scale"] + step, lo, hi)}
+            tot = jnp.sum(n)
+            now = jnp.where(tot > 0, jnp.sum(e["accept_sum"]) / jnp.maximum(tot, 1.0),
+                            a["pooled"][name])
+            pooled[name] = (1.0 - _REPORT_EMA) * a["pooled"][name] + _REPORT_EMA * now
+        # Merged, not replaced: another method's proposal entry must not be clobbered.
+        return ({"count": count, "pooled": pooled},
+                state._replace(discrete_proposal_params={**params, **new}), {})
+
+
+@adapter_mixin(lambda owner: owner._make_random_walk_adapter())
 class DiscreteRandomWalkAdaptation:
     """Mixin: adapt each random-walk coordinate's proposal scale toward a target acceptance.
 
@@ -78,10 +117,7 @@ class DiscreteRandomWalkAdaptation:
         self._rw_kappa = float(kwargs.get("discrete_rw_adapt_kappa", 0.6))
         self._rw_n0 = float(kwargs.get("discrete_rw_adapt_n0", 5.0))
         self._rw_methods = kwargs.get("discrete_update")
-        self._rw_count = 0
         self._rw_walks = None           # lazily: the model's random-walk updaters
-        self._rw_update = None          # cached jit
-        self._rw_pooled = {}            # {name: EMA of pooled acceptance, a JAX scalar}
         super()._init_hooks(**kwargs)
 
     def _rw_owned(self) -> list:
@@ -92,49 +128,25 @@ class DiscreteRandomWalkAdaptation:
                               if u.records_accept]
         return self._rw_walks
 
-    def _rw_make_update(self, walks):
-        """One jitted step for every random-walk parameter; the dict structure is fixed for the run."""
-        bounds = [(u.name, *u.log_scale_bounds) for u in walks]
-        target, ema = self._rw_target, _REPORT_EMA
-
-        def update(entries, pooled, gain):
-            new, new_pooled = {}, {}
-            for name, lo, hi in bounds:
-                e = entries[name]
-                n = e["n_proposed"]
-                alpha_bar = e["accept_sum"] / jnp.maximum(n, 1.0)
-                # A coordinate with no genuine proposal this iteration (every step clamped onto
-                # itself) carries no information about its scale, so it is left where it is.
-                step = jnp.where(n > 0, gain * (alpha_bar - target), 0.0)
-                new[name] = {**e, "log_scale": jnp.clip(e["log_scale"] + step, lo, hi)}
-                tot = jnp.sum(n)
-                pooled_now = jnp.where(tot > 0, jnp.sum(e["accept_sum"]) / jnp.maximum(tot, 1.0),
-                                       pooled[name])
-                new_pooled[name] = (1.0 - ema) * pooled[name] + ema * pooled_now
-            return new, new_pooled
-
-        return jax.jit(update)
-
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if not self.model.discrete_dim or self._phase is not Phase.WARMUP:
-            return state
-        walks = self._rw_owned()
-        if not walks:
-            return state
-        if self._rw_update is None:
-            self._rw_update = self._rw_make_update(walks)
-            self._rw_pooled = {u.name: jnp.asarray(self._rw_target, float) for u in walks}
+    def _make_random_walk_adapter(self) -> _RandomWalkAdapter:
+        walks = self._rw_owned() if self.model.discrete_dim else []
+        if walks:
             log.debug("discrete random-walk adaptation over %s: target acceptance %.3f, gain "
                       "%.3g (n + %.1f)^-%.2f", [u.name for u in walks], self._rw_target,
                       self._rw_rate, self._rw_n0, self._rw_kappa)
-        self._rw_count += 1
-        gain = self._rw_rate * (self._rw_count + self._rw_n0) ** (-self._rw_kappa)
-        params = state.discrete_proposal_params
-        entries, self._rw_pooled = self._rw_update(
-            {u.name: params[u.name] for u in walks}, self._rw_pooled, gain)
-        # Merged, not replaced: another method's proposal entry must not be clobbered.
-        return state._replace(discrete_proposal_params={**params, **entries})
+        return _RandomWalkAdapter([(u.name, *u.log_scale_bounds) for u in walks], self._rw_target,
+                                  self._rw_rate, self._rw_kappa, self._rw_n0)
+
+    @property
+    def _rw_count(self) -> int:
+        a = self.adaptation_state("discrete_random_walk")
+        return 0 if a is None else int(a["count"])
+
+    @property
+    def _rw_pooled(self) -> dict:
+        """``{name: EMA of the pooled acceptance}`` (the warmup-end report's figure only)."""
+        a = self.adaptation_state("discrete_random_walk")
+        return {} if a is None else a["pooled"]
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         """Report where each random walk's scale settled, and say plainly when it hit a clip."""

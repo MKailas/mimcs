@@ -85,6 +85,8 @@ Adaptation-related quantities (running mean/variance estimates, Robbins--Monro a
 
 > **Decision rationale.** Putting adaptation state inside the JAX state would require either (a) carrying it through JIT as large arrays or (b) using `jax.experimental.io_callback`. Both complicate the kernel. Since adaptation decisions are inherently Python-level (they may consult sample history, change hyperparameters, trigger chart switches), keeping them in Python is the cleaner split.
 
+> **Being revised (2026-12).** That holds for the *legacy* mixins, every in-tree one today. On a GPU its cost is the host round trip between kernel launches, which on the bci LGCP is most of warmup's overhead; fused into the kernel's program, the same adaptation costs ≤ 0.3 ms per iteration. Mixins are therefore being ported to `Adapter`s: pure functions over an adaptation-state pytree kept **beside** the state, not in it — so this NamedTuple, the kernel contract and the NUTS ⇄ SimpleNUTS oracle stay as they are. Python-level decisions (termination checks, `should_stop`, reporting) stay in Python. See doc 02, "Adapters"; this section is rewritten when the migration ends.
+
 ## The JIT Kernel Contract
 
 The kernel is a **pure function** with signature:
@@ -149,7 +151,7 @@ class Sampler:
 
 1. **Sample storage.** If the sampler decides the current state is a sample to be retained (not discarded as part of adaptation), it appends `state.sample` to the sample store. The decision of whether to save is made here, not inside the kernel.
 
-2. **Adaptation updates.** Compute running statistics from the accepted sample (mean, covariance, acceptance rate) and update the Python-side adaptation state. The adaptation state is held by the `Sampler` object itself, not in the JAX state.
+2. **Adaptation updates.** Compute running statistics from the accepted sample (mean, covariance, acceptance rate) and update the adaptation state: on the `Sampler` object for a legacy mixin, or an adapter's state beside the JAX state for a ported one (doc 02, "Adapters"; a fused adapter has already run inside the kernel's program by the time the chain reaches it).
 
 3. **Hyperparameter updates.** Apply adaptation schedules to kernel hyperparameters embedded in `state` (step size, mass matrix, chart hyperparameters). If updated, return a new state with the modified fields via `_replace`. Chart hyperparameter updates follow the same pattern as mass matrix updates: compute new values from Python-side accumulators, write into `state.chart_hyperparams` as a new tuple. Because the structure of `chart_hyperparams` is fixed (same pytree shape throughout the run), this does not trigger JIT recompilation.
 

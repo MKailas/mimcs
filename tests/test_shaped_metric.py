@@ -357,7 +357,6 @@ def test_score_centring_is_off_by_default_and_reaches_the_shaped_block_when_on()
 # adaptation (mimcs.adaptation._ema; tests/test_ema.py), so plain and shaped blocks run the same D(x).
 
 from mimcs.adaptation._stochastic import rm_gain, DEFAULT_KAPPA, DEFAULT_N0   # noqa: E402
-from mimcs.adaptation._subspace import _HeldBasisTracker                     # noqa: E402
 
 
 def _funnel_sampler(shape, **algo):
@@ -439,28 +438,40 @@ def test_mass_ema_warmup_drives_warmup_and_is_frozen(shaped):
 
 
 def test_mass_ema_warmup_whitens_the_shape_by_the_ema(monkeypatch):
-    """On: the shape tracker is fed the score whitened by the EMA ``D(x)``, not the raw iterate."""
-    seen = []
-    step = _HeldBasisTracker.step                   # the default low-rank tracker
+    """On: the shape tracker is fed the score whitened by the EMA ``D(x)``, not the raw iterate.
 
-    def spy(self, x_w, lr, count):
-        seen.append(np.array(x_w, dtype=float))
-        return step(self, x_w, lr, count)
-
-    monkeypatch.setattr(_HeldBasisTracker, "step", spy)
+    Checked on one step of the ported adapter run with jit disabled (inside the compiled program,
+    or a traced ``lax.cond``, the tracker only ever sees tracers): a spy on ``JaxTracker.step``
+    records its input, which must be the block score whitened by the EMA the step itself
+    produced."""
+    from mimcs.adaptation import ShapedMetricAdaptation
+    from mimcs.adaptation._subspace import JaxTracker
+    from mimcs.samplers.adapters import StepInfo
     sampler = _funnel_sampler(("lowrank", 1), mass_ema_warmup=True)
     sampler.initialize().warmup(200)
-    k = next(k for k in sampler.kinetics if k.id == "x")
+    assert sampler._shp_count > sampler._shp_min_samples, "the shape tracker never ran"
+    seen = []
+    step = JaxTracker.step
+
+    def spy(self, s, x_w, lr, count, aux=None):
+        seen.append(np.array(x_w, dtype=float))
+        return step(self, s, x_w, lr, count, aux)
+
+    monkeypatch.setattr(JaxTracker, "step", spy)
+    ad = sampler._adapter_of(ShapedMetricAdaptation)
     state = sampler.state
+    with jax.disable_jit():                 # lax.cond then runs the taken branch in Python
+        a, _, _ = ad.step(sampler._astate["shaped"], state, StepInfo(pre=None, raw=state))
+    k = next(k for k in sampler.kinetics if k.id == "x")
     labels = getattr(state, "discrete", None)
     score = np.asarray(sum(state.potential_grads.values()), dtype=float)[k.s:k.e]
 
     def whiten(params):
         return score / np.sqrt(np.asarray(k._D(state.coordinate, labels, params), dtype=float))
 
-    assert seen, "the shape tracker never ran"
-    np.testing.assert_allclose(seen[-1], whiten(sampler._shp_ema["x"]), rtol=1e-5)
-    assert not np.allclose(seen[-1], whiten(sampler._shp_diag["x"]), rtol=1e-3)   # control
+    assert seen, "the shape tracker was not called"
+    np.testing.assert_allclose(seen[-1], whiten(a["blocks"]["x"]["ema"]), rtol=1e-5)
+    assert not np.allclose(seen[-1], whiten(a["blocks"]["x"]["params"]), rtol=1e-3)   # control
 
 
 # --- automatic shape selection (the factory rule) ---------------------------- #

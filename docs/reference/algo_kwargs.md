@@ -1,7 +1,7 @@
 # `algo_kwargs` reference
 
 Every key `SamplerSpec.algo_kwargs` accepts, and every keyword a hand-built sampler takes. There
-are 85 of them across 18 modules, and they are invisible to introspection: adaptation mixins read
+are 86 of them across 18 modules, and they are invisible to introspection: adaptation mixins read
 their options by name out of `**kwargs`, so no signature, type hint or autodoc page lists them.
 Hence this table.
 
@@ -314,6 +314,7 @@ introspection, but they travel through `algo_kwargs` the same way.
 | `buffer_size` | `1024` | RNG buffer; prefer the build keyword `build(buffer_size=…)` |
 | `seed` | `0` | prefer the build keyword |
 | `save_gradients` | `True` | `BaseSampler`; keeps coordinate gradients for `summary()`'s Stein diagnostic |
+| `fuse_adapters` | `True` | `BaseSampler`; `False` runs every ported adaptation (`Adapter`) in-chain, one jit each, instead of fused into the kernel's program --- for debugging and as the fused path's oracle (`docs/design/02`, "Adapters") |
 
 ## Discrete parameters
 

@@ -82,7 +82,142 @@ transition — where an averaged mass is frozen), and `_initialize_hooks` (once,
 `sampler.initialize()`, before warmup). Termination mixins additionally vote through
 `should_stop()`.
 
-Mixins store their adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._step_size_accum`, `self._cov_estimate`). This state is not part of the JAX state NamedTuple and is never JIT-compiled.
+A *legacy* mixin stores its adaptation state as ordinary Python instance attributes on the `Sampler` object (e.g., `self._cov_estimate`), outside the JAX state NamedTuple, and works on the host. A *ported* mixin instead supplies an `Adapter` (below), whose state is a pytree beside the sampler state. Ported (GPU plan Stage 2 point 3): `RobbinsMonroStepSize` / `LineSearchStepSizeAdaptation`, `ScoreMassAdaptation`, `MetricAdaptation`, `DiscreteMarginalAdaptation`, `DiscreteRandomWalkAdaptation`, in a second round `LowRankAdaptation`, `ShapedMetricAdaptation` and `UnitVectorCenteringAdaptation` (its relabel and potential reseed run in-graph), and in a third round the rest: `MassMatrixAdaptation`, `RelativisticMassAdaptation`, `HessianSoftnessAdaptation` (the block spectrum in-graph), `CenteringAdaptation` / `RobustCenteringAdaptation` (one adapter on `_CenteringBase`, the estimator a subclass's three pure functions) and `DiagonalCovarianceAdaptation`. Every adaptation in `mimcs.adaptation` is now an adapter; so is the PT machinery (point 4: the per-rung adaptation as one vmap over the rungs, the ladder as a global adapter; doc 13). The legacy chain now carries only termination (which only observes) and third-party mixins; a third-party per-temperature mixin with a legacy hook gets the K-host loop. A ported mixin reports what it learned in `_warmup_end_hooks` (its `finalize` is jitted), which a PT sampler forwards to every rung host.
+
+### Adapters: adaptation as pure JAX, and the legacy shim
+
+On a GPU, every host read a legacy hook makes idles the device, and on the bci LGCP that cost is
+most of warmup's overhead (`tests/experiments/writeups/gpu_warmup_adaptation_proposal.md`; fused
+into the kernel's program, the same adaptation costs ≤ 0.3 ms per iteration). The way out is to
+port adaptations, one mixin at a time, to pure JAX the loop can compile with the kernel
+(`mimcs/samplers/adapters.py`):
+
+```python
+class Adapter:                       # static config captured at construction
+    name: str                        # key of its state in owner._astate
+    def init(self, state) -> a                              # first warmup iteration
+    def step(self, a, state, info) -> (a, state, records)   # pure; info = StepInfo(pre, raw)
+    def finalize(self, a, state) -> state                   # warmup -> sampling
+
+@adapter_mixin(lambda owner: MyAdapter(...))
+class MyAdaptation:                  # keeps _init_hooks, should_stop, reporting, accessors
+    ...
+```
+
+- **State beside the state.** `owner._astate[name]` is created by `init` at the first warmup
+  iteration (where a legacy mixin allocated on its first call) and kept across `warmup()` calls.
+  Its signature, and the sampler state's, must not change: checked once with `jax.eval_shape`.
+- **`StepInfo`** carries the kernel's input (`pre`, what `SpreadTracker.capture` keeps) and its raw
+  output (`raw`, what a legacy hook reads before `super()`), so there is no separate observe pass.
+- **Records.** `step` returns a dict of per-iteration arrays; the loop copies them with the
+  iteration's record (one prefetch) into a row store, read with `adaptation_records(name)`
+  (warmup only). Feature rows for a termination criterion are simply a record.
+- **The decorator writes the mixin's `_adapters`, `_postprocess_hooks` and `_finalize_hooks`**
+  (each `super()` first) and marks them; it refuses a class that writes one of them itself.
+
+**Order.** Postprocess work runs deepest-first, because every hook calls `super()` first, and the
+order carries real dependencies: centering re-charts the score a mass then reads; under PT the
+rung hosts run before the ladder's reseed. So an adapter runs in one of two ways, both exact:
+
+- **Fused**, when no legacy `_postprocess_hooks` lies below its class in the MRO: its work precedes
+  every legacy hook's anyway, so it runs inside one compiled program with the kernel. One program
+  serves both phases (a traced `adapting` flag), and `compile()` compiles it. The loop enters the
+  postprocess chain with the kernel's **raw** output — so legacy pre-`super()` reads see it — and
+  `BaseSampler`'s terminal, the deepest work position, substitutes the program's adapted state.
+  A hook that changed the state before `super()` would lose that work, so the terminal raises.
+- **In-chain** otherwise: one cached jit of `step`, called at its own class's place in the chain,
+  after the legacy work below it. This is the shim that keeps mixed samplers exact during the
+  migration and keeps third-party legacy mixins working. `fuse_adapters=False` runs every adapter
+  in-chain (debugging; an oracle for the fused path). A PT rung host runs adapters in-chain.
+
+With no adapter and `window_size=1` the loop is exactly the legacy one (`_kernel_jit`, the same
+calls in the same order), and `tests/test_loop_golden.py` pins the loop bitwise.
+
+### Windows: `window_size` iterations per compiled call
+
+Once every adapter is fused, nothing needs the host between two iterations except the record and
+termination's observation, so `warmup()` and `sample()` run **windows** (default
+`window_size=100`, a constructor / `spec.build` / `make_sampler` argument like `buffer_size`):
+one compiled call is a `lax.while_loop` over the program body (draw → kernel → fused adapters)
+with a traced trip count, each iteration writing the record row the per-iteration loop would have
+committed into row `i` of buffers `window_size` deep
+(diagnostics, step size, adapter records, the retained draw / labels / score, the derived
+quantities' inputs, and `_window_rows`). The host is back only at window ends, where
+`_commit_window` appends the rows in order and the window-aware hooks (`_window_hooks`) observe.
+
+- **One executable.** The trip count is traced, so a window cut short and the sampling phase
+  (traced `adapting`) run the same compiled call; `compile()` compiles it with a trip count of 0.
+  The per-iteration program is not compiled. *Not* a `lax.scan` of `window_size` slots each masked
+  by `lax.cond(i < n, ...)`, the first form: with the kernel's trajectory loops inside a
+  conditional, XLA:GPU copied parallel tempering's 8 MB state inside the loops, +24% per gradient
+  on PT bci (nothing on a single chain), and the scan compiled some adapters an ulp differently
+  from the per-iteration program.
+- **Exactly the per-iteration stream.** A window takes its draws from the RNG buffer
+  (`RNGBuffer.take`) and never crosses a refill; it never runs past the next `_next_boundary`, so
+  `should_stop()` is asked exactly where it could flip and warmup ends at the same iteration;
+  `warmup(n)` twice continues. `window_size` is therefore a speed knob, not a stream parameter
+  (unlike `buffer_size`). On the CPU the windowed loop is bitwise the per-iteration one on every
+  golden configuration --- every mass type, the learned and shaped metrics, Gibbs labels, derived
+  quantities (`lax.map` over the window), centering, PT with labels, the ladder and mixed blocks
+  (`tests/test_windows.py`).
+- **When the loop stays per-iteration.** `window_size=1`; an adapter in-chain (a legacy hook below
+  it, or `fuse_adapters=False`); a `_preprocess_hooks` anywhere (the PT host loop); a legacy
+  `_postprocess_hooks` without a window form; an undeclared `should_stop`; or a loop patched on the
+  instance (`step`, `preprocess`, `postprocess`, `_preprocess_hooks`, `_postprocess_hooks`,
+  `_kernel_jit` --- a capture or a recording hook must see every iteration). A kernel whose
+  transition changes the state's signature takes single steps until it stops changing (the
+  window's loop carries one).
+- **A window form for an observer.** A mixin whose legacy hook only *reads* the state (termination
+  buffers `state.sample` and checks at its boundaries) adds `_window_rows(state)` (traced: the
+  arrays it reads, stacked over the window) and `_window_hooks(rows, n)` (host: the same
+  observation for the window's `n` iterations). The windowed loop then runs past it, and its
+  `should_stop()` flips can only fall on a window end --- so the declared boundaries must be right,
+  which the per-iteration loop enforces and a window cannot check.
+
+**Ports and their oracle.** A port is held, open loop, against its legacy mixin frozen in
+`tests/_legacy_adaptation.py` on one recorded stream (`tests/_replay.py`, `tests/test_port_replay.py`):
+at x64 every adapted quantity agrees to ≤ 1e-10 (measured 1e-16–1e-14), a perturbed adapter must
+not, and float32 is checked against the float64 reference (≤ 1.3e-6 over 1000 iterations on benign
+targets; the stiff ones are an experiment). A port's adaptation runs in the run's own precision ---
+float32 unless x64 --- where the legacy NumPy ran float64 throughout. Measured on CPU: fused and in-chain runs
+are bitwise equal, and so is the kernel inside the program against `_kernel_jit` alone
+(`tests/test_adapters.py`).
+
+**Float32 numerics** (`mimcs/_numerics.py`; the float32 hardening round, 2026-12). Adapting in
+float32 broke where the adaptations square scores: a far-from-mode transient's scores reach
+1e9 (kilpisjarvi) and more, and on unmodified code a whitened score of 1e10 already stalled
+every dense, low-rank, learned and relativistic step (an overflowing clip norm zeroed it, or the
+non-finite guard skipped it), while 1e20 turned the diagonal and dense steps into `nan`
+(`tests/test_f32_hardening.py`: 33 of its 35 stress cases fail on the control). Conventions, all from the dtype,
+so float64 is untouched wherever nothing binds:
+
+- **Whitened forms in log space.** A score enters squared only as `g exp(-log M / 2)`, a spread as
+  `u exp(log M / 2)`; never `g**2 / M` or `exp(log D)` in a quotient (the shaped spread's
+  `sqrt((D_new + D_old) / 2)` is a log-sum-exp).
+- **Saturation at `H = finfo.max^(1/4) / 2`** (2.1e9 in float32) of a whitened score or spread
+  (`saturate`; per vector for the dense steps, whose step is homogeneous in the score; inside the
+  learned losses `saturated_square` substitutes a constant, so value and gradient are bitwise the
+  unsaturated ones below `H`). Every adaptive clip binds long before, so only inf/nan is removed.
+- **Scaled norms** (`safe_norm`) for every clip norm, and the dense multiplicative step's
+  eigenvalue norm (a fourth power of the whitened score).
+- **Score-driven masses are clamped at `B = log(finfo.max) - 8`** (80.7 nats in float32) --- a
+  diagonal / low-rank `log M`, a dense factor's log diagonal at `B / 2`, a relativistic `log m` at
+  `B / 2` --- counted and reported with a WARNING at warmup end: the kinetic's momentum is
+  `z sqrt(M)` and its energy squares it, so `p^2` overflows from `log M ~ 88.7 - 2 log|z|`. (Half
+  that, 44, bound on every float32 seed of the stiff kilpisjarvi transient, whose float64 log mass
+  peaks at 46--49.) **A covariance mass is floored at `e^-B`** (a dense
+  factor's diagonal at `e^(-B/2)`): a stuck coordinate decays it toward an infinite mass, and the
+  floor also keeps the rank-one update's division finite (a refactorisation is not needed: a factor
+  drifted by rounding is still a valid positive-definite one).
+- **Runaways are not clamped**: a free ladder past `e^88` (beta 0) or a robust-centering scale that
+  overflows is reported at warmup end, since such an adaptation has already failed.
+- The dense multiplicative step works from `K = chol(M)` with triangular solves, not from the
+  factor `S` it produced (the step is invariant under `S -> S Q`).
+- **Left as they are, deliberately:** `chol(M^{-1})` as a QR of `K^{-1}` loses `cond(K)` (useless
+  in float32 from ~1e6), but `L L^T` is always a valid mass, so it costs efficiency, never
+  correctness; the discrete Hastings term's ulp noise and the float32 `pow` in the Robbins--Monro
+  gain (~2e-7 low) have no exact rewrite and sit below float32's own noise; the held basis's
+  eigh / QR resolution is float32's.
 
 ### The mixins that exist
 
@@ -291,6 +426,13 @@ Two phases, not three: thinning is the caller's business, and every adaptation g
 `self._phase is Phase.WARMUP`.
 
 The warmup→sampling transition is driven by the cooperative `should_stop()` chain, which `warmup()` consults once per iteration (terminal answer: no, so `warmup(n)` without a termination mixin runs exactly `n` iterations). A termination mixin overrides it with a convergence criterion computed from the draws' *features* — see `10_warmup_termination.md`, which also explains why the adapted parameters are deliberately not consulted.
+
+**Boundaries.** A mixin that overrides `should_stop()` declares, through the cooperative
+`_next_boundary(seen)`, the warmup-iteration counts at which its answer can change (termination:
+its checks); `seen` is `_warmup_seen`, the warmup iterations over every `warmup()` call. `warmup()`
+raises if the answer flips anywhere else, and a class that overrides `should_stop()` without
+declaring is read as "every iteration". The contract is what lets a driver run the iterations
+between two boundaries without asking — Stage 3's windows.
 
 ## Diagnostics
 

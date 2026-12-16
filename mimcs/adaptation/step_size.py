@@ -24,8 +24,11 @@ Two defaults are worth noting:
   --- the gain stays large (fast movement); once it starts oscillating around the target the
   counter advances and the gain decays. Only the previous sign need be stored.
 
-Adaptation bookkeeping (the step counter, the previous error sign) lives on the Python
-object, never in the JAX state. Only the resulting ``step_size`` is written back.
+The adaptation is an :class:`~mimcs.samplers.adapters.Adapter` (pure JAX; GPU warmup plan,
+Stage 2): its bookkeeping (the step counter, the previous error sign) is the adapter's state,
+kept beside the sampler state, and the update can run inside the kernel's compiled program. Only
+the resulting ``step_size`` is written into the state. The counters are elementwise, so a step size
+adapted per rung under parallel tempering gets one Kesten counter per rung.
 """
 
 from __future__ import annotations
@@ -36,13 +39,49 @@ import jax.numpy as jnp
 import numpy as np
 
 from .._logging import get_logger
-from ..samplers.base import Phase
+from ..samplers.adapters import Adapter, adapter_mixin
 
 log = get_logger(__name__)
 
 
+class _StepSizeAdapter(Adapter):
+    """``log step <- log step + gain_n (signal - target)``, ``gain_n = rate (n + n0)^-kappa``;
+    under ``accelerated`` the counter ``n`` advances only where the error's sign flips (Kesten)."""
+
+    name = "step_size"
+
+    def __init__(self, signal: str, target: float, rate: float, kappa: float, n0: float,
+                 accelerated: bool):
+        self.signal, self.target, self.rate = signal, target, rate
+        self.kappa, self.n0, self.accelerated = kappa, n0, accelerated
+
+    def init(self, state):
+        # Kesten keeps one counter and one previous sign per error entry (a per-rung step size
+        # has one per rung); the plain counter is a scalar, as it always was.
+        shape = jnp.shape(state.diagnostics[self.signal]) if self.accelerated else ()
+        return {"count": jnp.zeros(shape, jnp.int32), "prev_sign": jnp.zeros(shape, jnp.int32)}
+
+    def step(self, a, state, info):
+        error = state.diagnostics[self.signal] - self.target
+        count, prev = a["count"], a["prev_sign"]
+        if self.accelerated:
+            sign = jnp.sign(error).astype(jnp.int32)
+            count = count + ((prev != 0) & (sign != 0) & (sign != prev)).astype(jnp.int32)
+            prev = jnp.where(sign != 0, sign, prev)
+        else:
+            count = count + 1
+        gain = self.rate * (count + self.n0) ** (-self.kappa)
+        new_log = jnp.log(state.step_size) + gain * error
+        return ({"count": count, "prev_sign": prev},
+                state._replace(step_size=jnp.exp(new_log)), {})
+
+
+@adapter_mixin(lambda owner: owner._make_step_size_adapter())
 class RobbinsMonroStepSize:
     """Mixin: adapt ``state.step_size`` to hit a target acceptance probability."""
+
+    #: the diagnostic driven toward ``target_accept`` (a line-search variant reads its proxy)
+    _step_size_signal_key = "accept_prob"
 
     def _init_hooks(self, **kwargs):
         self._target_accept = float(kwargs.get("target_accept", 0.234))
@@ -53,12 +92,20 @@ class RobbinsMonroStepSize:
         self._ss_kappa = float(kwargs.get("step_size_adapt_kappa", 0.6))
         self._ss_n0 = float(kwargs.get("step_size_adapt_n0", 5.0))
         self._ss_accelerated = bool(kwargs.get("accelerated", False))
-        self._ss_count = 0
-        self._ss_prev_sign = 0          # last nonzero sign of the error (Kesten trick)
         super()._init_hooks(**kwargs)
         log.debug("step-size adaptation: target acceptance %.3f, gain %.3g (n + %.1f)^-%.2f%s",
                   self._target_accept, self._ss_rate, self._ss_n0, self._ss_kappa,
                   ", Kesten-accelerated" if self._ss_accelerated else "")
+
+    def _make_step_size_adapter(self) -> _StepSizeAdapter:
+        return _StepSizeAdapter(self._step_size_signal_key, self._target_accept, self._ss_rate,
+                                self._ss_kappa, self._ss_n0, self._ss_accelerated)
+
+    @property
+    def _ss_count(self) -> int:
+        """Updates that advanced the gain schedule so far (the largest over a per-rung counter)."""
+        a = self.adaptation_state("step_size")
+        return 0 if a is None else int(np.max(a["count"]))
 
     def _warmup_end_hooks(self, completed: int, stopped: bool) -> None:
         super()._warmup_end_hooks(completed, stopped)
@@ -76,39 +123,6 @@ class RobbinsMonroStepSize:
             log.debug("step-size adaptation ended at %.4g after %d update(s) (final gain %.3g)",
                       step, self._ss_count, gain)
 
-    def _step_size_signal(self, state):
-        """The acceptance signal step-size adaptation is driven toward ``target_accept``. The base
-        mixin uses the real trajectory acceptance; a line-search variant overrides this to use a
-        coarse-level proxy (see :class:`LineSearchStepSizeAdaptation`)."""
-        return state.diagnostics["accept_prob"]
-
-    def _postprocess_hooks(self, state):
-        state = super()._postprocess_hooks(state)
-        if self._phase is not Phase.WARMUP:
-            return state
-
-        error = self._step_size_signal(state) - self._target_accept
-        if self._ss_accelerated:
-            # Advance the counter only when the error changes sign (Kesten). One ``float`` here,
-            # not two: each is a blocking device-to-host sync.
-            err = float(error)
-            sign = int(math.copysign(1.0, err)) if err != 0.0 else 0
-            if self._ss_prev_sign != 0 and sign != 0 and sign != self._ss_prev_sign:
-                self._ss_count += 1
-            if sign != 0:
-                self._ss_prev_sign = sign
-        else:
-            self._ss_count += 1
-
-        gain = self._ss_rate * (self._ss_count + self._ss_n0) ** (-self._ss_kappa)
-        # Deliberately *not* under ``jax.jit``. Isolated, the compiled form of these five
-        # dispatches is ~5x faster; end to end it was measured **20% slower** on a 200-d model
-        # (warmup 7.34s -> 8.79s, reproduced across runs and isolated by reverting this line
-        # alone). At three flops the per-call dispatch of a jitted function costs more than the
-        # eager ops it replaces, and eager dispatch is asynchronous where the jit call is not.
-        new_log = jnp.log(state.step_size) + gain * error
-        return state._replace(step_size=jnp.exp(new_log))
-
 
 class LineSearchStepSizeAdaptation(RobbinsMonroStepSize):
     """Step-size adaptation for the WALNUTS line-search integrators.
@@ -122,5 +136,4 @@ class LineSearchStepSizeAdaptation(RobbinsMonroStepSize):
     acceptance still governs the actual Metropolis / multinomial accept; only adaptation changes.
     """
 
-    def _step_size_signal(self, state):
-        return state.diagnostics["proxy_accept_prob"]
+    _step_size_signal_key = "proxy_accept_prob"
