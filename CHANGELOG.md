@@ -58,10 +58,13 @@
   phases), the records committed and termination's observation and check run at window ends.
   Windows never cross an RNG refill or a termination boundary, so draws, stopping iteration and
   stores are the per-iteration loop's (bitwise on CPU on every golden configuration). GPU (GH200,
-  x64, 8 seeds): warmup and sampling 2-3 ms/iteration cheaper, 0.15-0.54x on small models, 0.88x
-  bci r1. A first form, a `lax.scan` with each slot masked by `lax.cond`, cost parallel tempering
-  24% per gradient (state copies inside the trajectory loops) and is replaced. A legacy hook, an
-  in-chain adapter or a patched loop keeps the per-iteration loop. Termination gained a window
+  x64, 8-16 seeds; warmup / sampling time against `window_size=1`): small models 0.15-0.54x,
+  bci 0.87 / 0.85 (round 1) and 0.93 / 0.93 (round 2), PT bci 0.91 / 0.89 (round 1) and
+  0.95 / 0.89 wall (round 2); the per-gradient cost unchanged, the 2-5 ms/iteration of host work
+  removed, sampling statistics indistinguishable from a rounding control. A first form, a
+  `lax.scan` with each slot masked by `lax.cond`, cost parallel tempering 24% per gradient (state
+  copies inside the trajectory loops) and is replaced. A legacy hook, an in-chain adapter or a
+  patched loop keeps the per-iteration loop. Termination gained a window
   form (`_window_rows`, `_window_hooks`).
 
 ## v0.1.24
